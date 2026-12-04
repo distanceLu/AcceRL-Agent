@@ -33,7 +33,7 @@ import torch.nn.functional as F
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
 from torch.utils.tensorboard import SummaryWriter
-from transformers import AutoModelForCausalLM, AutoTokenizer
+from transformers import AutoModel, AutoModelForCausalLM, AutoTokenizer
 
 import vllm
 from vllm import SamplingParams
@@ -69,8 +69,22 @@ from accerl_agent.rl_data import (
     TerminationReason,
     _compute_batched_token_gae_unchecked,
     classify_textworld_termination_reason,
+    freeze_rollout_ppo_response_targets,
     textworld_ppo_boundary_is_terminal,
 )
+from accerl_agent.rollout_critic import VALUE_REQUEST_PREFIX, RolloutCriticClient
+from accerl_agent.varlen_batching import pack_sequence_indices, split_packs_to_count
+from accerl_agent.ppo_early_stop import (
+    K2EarlyStopState, K2TokenFilterState, RawTokenKLState, graph_zero,
+)
+from accerl_agent.textworld_game_scheduler import ShuffledGameQueue
+from accerl_agent.textworld_pbrs import TextWorldPotential, token_pbrs_reward
+from accerl_agent.textworld_reward_stats import (
+    ACTION_REWARD_METRICS_PREFIX,
+    ActionRewardStats,
+    summarize_action_rewards,
+)
+from accerl_agent.sharded_adamw import ShardAdamW, local_shard, plan_moment_offload
 
 
 def get_local_ip() -> str:
@@ -176,14 +190,13 @@ class PreparedVarlenPack:
     version_lag_sum: float
     sample_count: int
     valid_trajectory_count: int = 0
+    telemetry_samples: tuple = ()
 
 
 @dataclass(frozen=True)
-class PPOFlatTokenView:
-    """Layout-independent token tensors consumed by the PPO objective."""
+class PPOValueView:
+    """Response-aligned critic predictions and boundaries used by GAE."""
 
-    current_logprobs: torch.Tensor
-    old_logprobs: torch.Tensor
     current_values: torch.Tensor
     rewards: torch.Tensor
     terminated: torch.Tensor
@@ -193,6 +206,16 @@ class PPOFlatTokenView:
     response_counts: torch.Tensor
     bootstrap_values: torch.Tensor
     bootstrap_mask: torch.Tensor
+    action_end_mask: torch.Tensor | None = field(default=None, kw_only=True)
+
+
+@dataclass(frozen=True)
+class PPOFlatTokenView(PPOValueView):
+    """Layout-independent token tensors consumed by the PPO objective."""
+
+    current_logprobs: torch.Tensor
+    old_logprobs: torch.Tensor
+    model_outputs_finite: torch.Tensor | None = None
 
 
 @dataclass(frozen=True)
@@ -586,6 +609,8 @@ def make_grpo_varlen_batch(
 
 def _make_ppo_varlen_batch_unchecked(
     examples: List[RawPPOSample],
+    *,
+    action_discount: bool = False,
 ) -> Dict[str, torch.Tensor]:
     """Pack immutable, constructor-validated PPO replay samples."""
 
@@ -594,6 +619,7 @@ def _make_ppo_varlen_batch_unchecked(
     response_rewards: List[float] = []
     response_terminated: List[bool] = []
     response_truncated: List[bool] = []
+    response_action_ends: List[bool] = []
     position_ids: List[int] = []
     cu_seqlens = [0]
     target_indices: List[int] = []
@@ -615,6 +641,10 @@ def _make_ppo_varlen_batch_unchecked(
             for start, end in example.response_spans
             for position in range(start, end)
         ]
+        if action_discount:
+            for start, end in example.response_spans:
+                response_action_ends.extend([False] * (end - start - 1))
+                response_action_ends.append(True)
         response_count = len(local_targets)
         target_indices.extend(
             sequence_start + position for position in local_targets
@@ -655,7 +685,7 @@ def _make_ppo_varlen_batch_unchecked(
     ]
     # Derived packing metadata below is Trainer-local and is never persisted
     # in Replay.
-    return {
+    batch = {
         "input_ids": torch.tensor([input_ids], dtype=torch.long),
         "position_ids": torch.tensor([position_ids], dtype=torch.long),
         "cu_seqlens": torch.tensor(cu_seqlens, dtype=torch.int32),
@@ -702,6 +732,17 @@ def _make_ppo_varlen_batch_unchecked(
             dtype=torch.long,
         ),
     }
+    if action_discount:
+        batch["response_action_ends"] = torch.tensor(response_action_ends, dtype=torch.bool)
+    if any(example.raw_advantages is not None for example in examples):
+        if any(example.raw_advantages is None for example in examples):
+            raise ValueError("Cannot mix JIT and rollout GAE samples in one pack.")
+        for name in ("raw_advantages", "returns"):
+            batch[name] = torch.tensor(
+                [value for example in examples for value in getattr(example, name)],
+                dtype=torch.float32,
+            )
+    return batch
 
 
 def select_varlen_pack(
@@ -720,7 +761,7 @@ def select_varlen_pack(
     total_tokens = 0
     for original_index, prepared in ordered:
         length = len(prepared.input_ids)
-        if len(selected) >= max_sequences:
+        if max_sequences > 0 and len(selected) >= max_sequences:
             break
         if total_tokens + length > token_budget:
             continue
@@ -792,9 +833,19 @@ def build_tokenizer(args: argparse.Namespace, log: bool = True):
 
 
 def build_model(args: argparse.Namespace, device, compute_dtype, log: bool = True):
+    return _load_training_model(args, device, compute_dtype, log, AutoModelForCausalLM, args.model_path)
+
+
+def build_critic_backbone(args: argparse.Namespace, device, compute_dtype, log: bool = True):
+    saved_backbone = os.path.join(args.model_path, "critic", "backbone")
+    source = saved_backbone if os.path.exists(saved_backbone) else args.model_path
+    return _load_training_model(args, device, compute_dtype, log, AutoModel, source)
+
+
+def _load_training_model(args, device, compute_dtype, log, model_class, source):
     if log:
         print(
-            f"[init] Loading model from {args.model_path} "
+            f"[init] Loading {model_class.__name__} from {source} "
             f"(storage_device=cpu, storage_dtype={torch.float32}, "
             f"target_device={device}, compute_dtype={compute_dtype})"
         )
@@ -805,7 +856,7 @@ def build_model(args: argparse.Namespace, device, compute_dtype, log: bool = Tru
         "trust_remote_code": args.trust_remote_code,
     }
     model_kwargs["attn_implementation"] = "flash_attention_2"
-    model = AutoModelForCausalLM.from_pretrained(args.model_path, **model_kwargs)
+    model = model_class.from_pretrained(source, **model_kwargs)
     attention_implementation = getattr(
         model.config,
         "_attn_implementation",
@@ -1060,6 +1111,10 @@ class FSDPTrainWorker:
         self.rank = rank
         self.fsdp_world_size = fsdp_world_size
         self.replay_buffer = replay_buffer
+        self.research = None
+        if getattr(args, "research_config", None):
+            from testForAcceRL.live import recorder_for
+            self.research = recorder_for(args, "trainer", rank)
         self.weight_sync_packed_buffer_bytes = (
             args.weight_sync_packed_buffer_bytes
         )
@@ -1120,6 +1175,7 @@ class FSDPTrainWorker:
         validate_selected_forward_support(model, args)
         configure_full_training(model)
         log_parameter_count(model, rank=rank)
+        separate_critic = getattr(args, "separate_critic_backbone", False)
 
         value_head, value_head_loaded = build_value_head(
             args,
@@ -1256,7 +1312,7 @@ class FSDPTrainWorker:
             min_free_device_bytes,
             self.args.fsdp_static_memory_fraction_limit,
         )
-        if self.rank == 0:
+        if self.rank == 0 and not separate_critic:
             print(
                 "[train] FSDP precision/memory contract: "
                 "storage=float32 optimizer=float32 reduce=float32 "
@@ -1273,7 +1329,7 @@ class FSDPTrainWorker:
                 f"total_device={total_device_bytes / 1024**3:.3f}GiB "
                 f"limit_fraction={self.args.fsdp_static_memory_fraction_limit:.3f}"
             )
-        if memory_estimate["total_bytes"] > memory_limit_bytes:
+        if not separate_critic and memory_estimate["total_bytes"] > memory_limit_bytes:
             raise RuntimeError(
                 "Estimated FP32 FSDP/AdamW static peak exceeds the configured "
                 "free-GPU-memory limit: "
@@ -1302,6 +1358,7 @@ class FSDPTrainWorker:
             model,
             mesh=self.trainer_mesh,
             mp_policy=policy_mp_policy,
+            **({"reshard_after_forward": True} if separate_critic else {}),
         )
         if expert_parallel_setup is not None:
             validate_expert_parallel_setup(
@@ -1311,6 +1368,19 @@ class FSDPTrainWorker:
 
         self.model = model
         self.value_head = value_head
+        self.critic_backbone = None
+        self.critic_backbone_params = []
+        if separate_critic:
+            # Finish sharding the actor before loading the second FP32 backbone.
+            critic = build_critic_backbone(args, self.device, self.compute_dtype, log=rank == 0)
+            configure_full_training(critic)
+            for layer in critic.layers:
+                fully_shard(layer, mesh=self.trainer_mesh, mp_policy=policy_mp_policy,
+                            reshard_after_forward=True)
+            fully_shard(critic, mesh=self.trainer_mesh, mp_policy=policy_mp_policy,
+                        reshard_after_forward=True)
+            self.critic_backbone = critic
+            self.critic_backbone_params = list(critic.named_parameters())
         self.expert_parallel_setup = expert_parallel_setup
         self.expert_parameters = (
             list(expert_parallel_setup.expert_params)
@@ -1318,6 +1388,8 @@ class FSDPTrainWorker:
             else []
         )
         fsdp_roots = [self.model]
+        if self.critic_backbone is not None:
+            fsdp_roots.append(self.critic_backbone)
         if self.value_head is not None:
             fsdp_roots.append(self.value_head)
         fsdp_modules = [
@@ -1360,8 +1432,9 @@ class FSDPTrainWorker:
         self.value_head_parameters = [
             param for _, param in self.value_head_params
         ]
+        critic_parameters = [param for _, param in self.critic_backbone_params]
         self.trainable_parameter_list = (
-            self.policy_trainable_parameters + self.value_head_parameters
+            self.policy_trainable_parameters + critic_parameters + self.value_head_parameters
         )
         self._validate_fp32_parameter_storage()
         self._require_finite_parameters("FSDP initialization parameter check")
@@ -1373,6 +1446,12 @@ class FSDPTrainWorker:
                 "group_name": "policy",
             }
         ]
+        if critic_parameters:
+            optimizer_groups.append({
+                "params": critic_parameters,
+                "lr": args.learning_rate,
+                "group_name": "critic_backbone",
+            })
         if self.value_head_parameters:
             optimizer_groups.append(
                 {
@@ -1381,16 +1460,60 @@ class FSDPTrainWorker:
                     "group_name": "value_head",
                 }
             )
-        self.optimizer = torch.optim.AdamW(
-            optimizer_groups,
-            weight_decay=args.weight_decay,
-            foreach=False,
-            fused=False,
-        )
+        if separate_critic:
+            # Largest shards first within each network. Prioritize offloading
+            # the new critic's moments to keep the actor close to the baseline.
+            by_size = lambda param: local_shard(param).numel()
+            offload_order = sorted(critic_parameters, key=by_size, reverse=True)
+            offload_order.extend(sorted(self.policy_trainable_parameters, key=by_size, reverse=True))
+            offload_order.extend(self.value_head_parameters)
+            # Cover simultaneous layer all-gather / prefetch on both networks.
+            # With EP, the FSDP-only critic still gathers complete MoE layers.
+            critic_max_group = max(
+                sum(p.numel() for p in layer.parameters()) for layer in self.critic_backbone.layers
+            )
+            compute_group_bytes = max(
+                memory_estimate["largest_compute_group_bytes"],
+                critic_max_group * self.compute_dtype.itemsize,
+            )
+            workspace = (
+                4 * compute_group_bytes + dispatcher_memory["worst_case_bytes"]
+                + retained_expert_compute_bytes
+            )
+            offload, planned, minimum, host_bytes = plan_moment_offload(
+                offload_order, memory_limit_bytes, workspace
+            )
+            # Make every rank take the same failure path before PPO collectives.
+            peaks = torch.tensor([planned, minimum, host_bytes], dtype=torch.int64, device=self.device)
+            dist.all_reduce(peaks, op=dist.ReduceOp.MAX, group=self.loss_pg)
+            max_planned, max_minimum, max_host = peaks.tolist()
+            if max_planned > memory_limit_bytes:
+                raise RuntimeError(
+                    "Two FSDP backbones exceed the configured GPU budget even with all "
+                    f"AdamW moments offloaded: minimum={max_minimum / 1024**3:.2f} GiB/rank, "
+                    f"limit={memory_limit_bytes / 1024**3:.2f} GiB/rank."
+                )
+            if rank == 0:
+                print(
+                    "[train] Separate actor/critic FSDP: FP32 parameters and gradients on GPU, "
+                    f"layer compute={self.compute_dtype_name}, "
+                    f"max planned static GPU={max_planned / 1024**3:.2f} GiB/rank, "
+                    f"max CPU AdamW moments={max_host / 1024**3:.2f} GiB/rank, "
+                    f"GPU budget={memory_limit_bytes / 1024**3:.2f} GiB/rank."
+                )
+            self.optimizer = ShardAdamW(optimizer_groups, offload, weight_decay=args.weight_decay)
+        else:
+            self.optimizer = torch.optim.AdamW(
+                optimizer_groups, weight_decay=args.weight_decay, foreach=False, fused=False,
+            )
         self.optimizer.zero_grad(set_to_none=True)
 
         self.train_micro_step = 0
+        self.train_window_step = 0
         self.optimizer_step = 0
+        self.published_optimizer_steps: dict[int, int] = {}
+        self._ppo_early_stop_state = None
+        self._ppo_token_filter_state = None
         self._gradient_precision_validated = False
         self._optimizer_precision_validated = False
         self.ppo_adv_ema_mean: float | None = None
@@ -1463,16 +1586,19 @@ class FSDPTrainWorker:
             ),
         }
 
+    def _named_trainable_parameters(self):
+        for prefix, named_params in (
+            ("policy", self.policy_params),
+            ("critic_backbone", self.critic_backbone_params),
+            ("value_head", self.value_head_params),
+        ):
+            for name, param in named_params:
+                yield f"{prefix}.{name}", param
+
     def _validate_fp32_parameter_storage(self) -> None:
         invalid = [
             (name, str(param.dtype))
-            for name, param in (
-                [(f"policy.{name}", param) for name, param in self.policy_params]
-                + [
-                    (f"value_head.{name}", param)
-                    for name, param in self.value_head_params
-                ]
-            )
+            for name, param in self._named_trainable_parameters()
             if param.is_floating_point() and param.dtype != torch.float32
         ]
         if invalid:
@@ -1483,14 +1609,7 @@ class FSDPTrainWorker:
 
     def _require_finite_parameters(self, context: str) -> None:
         _raise_if_nonfinite_tensors(
-            [
-                (f"policy.{name}", param)
-                for name, param in self.policy_params
-            ]
-            + [
-                (f"value_head.{name}", param)
-                for name, param in self.value_head_params
-            ],
+            self._named_trainable_parameters(),
             context=context,
         )
 
@@ -1499,13 +1618,7 @@ class FSDPTrainWorker:
             return
         present_gradient_count = 0
         invalid = []
-        for name, param in (
-            [(f"policy.{name}", param) for name, param in self.policy_params]
-            + [
-                (f"value_head.{name}", param)
-                for name, param in self.value_head_params
-            ]
-        ):
+        for name, param in self._named_trainable_parameters():
             if param.grad is None:
                 continue
             present_gradient_count += 1
@@ -1614,6 +1727,10 @@ class FSDPTrainWorker:
         )
         if not algorithm_matches or len(sample.input_ids) > self.args.max_length:
             return None
+        if isinstance(sample, RawPPOSample):
+            rollout_gae = getattr(self.args, "ppo_gae_mode", "jit") == "rollout"
+            if (sample.raw_advantages is not None) != rollout_gae:
+                raise ValueError("Replay PPO targets do not match --ppo-gae-mode.")
         return sample
 
     def _collate_prepared_rl_samples(
@@ -1623,23 +1740,26 @@ class FSDPTrainWorker:
         move_to_device: bool = True,
     ) -> Dict[str, torch.Tensor]:
         if self.args.rl_algorithm == "ppo":
-            batch = _make_ppo_varlen_batch_unchecked(prepared_samples)
+            batch = _make_ppo_varlen_batch_unchecked(
+                prepared_samples,
+                action_discount=getattr(self.args, "pbrs_reward", False),
+            )
         else:
             batch = make_grpo_varlen_batch(prepared_samples)
         if move_to_device:
             batch = move_batch_to_device(batch, self.device)
         return batch
 
-    @staticmethod
     def _version_lag_stats(
+        self,
         samples: List[RLSample],
-        trainer_version: float,
+        trainer_optimizer_step: int,
     ) -> Tuple[float, int]:
         lag_sum = sum(
             max(
-                trainer_version
-                - sample.behavior_version,
-                0.0,
+                trainer_optimizer_step
+                - self.published_optimizer_steps[sample.behavior_version],
+                0,
             )
             for sample in samples
         )
@@ -1671,12 +1791,10 @@ class FSDPTrainWorker:
         self.pending_prepared_samples = remaining
         return selected
 
-    def _next_varlen_cpu_pack(
-        self,
-        trainer_version: float,
-    ) -> PreparedVarlenPack:
-        """Prepare one Varlen pack without moving any tensor to the GPU."""
+    def _wait_for_replay_warmup(self) -> Dict[str, int]:
+        """Wait for the configured replay warmup before sampling a window."""
         replay_stats = self.get_replay_stats()
+        research_wait_start = time.monotonic_ns()
         warmup_deadline = None
         if self.args.replay_sample_timeout_seconds > 0:
             warmup_deadline = time.monotonic() + self.args.replay_sample_timeout_seconds
@@ -1691,16 +1809,67 @@ class FSDPTrainWorker:
             time.sleep(self.args.replay_wait_sleep_seconds)
             replay_stats = self.get_replay_stats()
 
+        if self.research is not None:
+            self.research.emit("trainer_data_wait", phase="warmup", seconds=(time.monotonic_ns() - research_wait_start) / 1e9)
+        return replay_stats
+
+    def _sample_fixed_episode_batch(self) -> List[RLSample]:
+        """Select exactly this rank's episode-use quota, before any packing."""
+        self._wait_for_replay_warmup()
+        quota = self.args.global_batch_size // self.fsdp_world_size
+        collected = []
+        deadline = None
+        if self.args.replay_sample_timeout_seconds > 0:
+            deadline = time.monotonic() + self.args.replay_sample_timeout_seconds
+        while len(collected) < quota:
+            fetch_start = time.monotonic_ns()
+            sampled = ray.get(self.replay_buffer.sample.remote(quota - len(collected)))
+            if self.research is not None:
+                self.research.emit("trainer_data_wait", phase="sample_rpc", seconds=(time.monotonic_ns() - fetch_start) / 1e9)
+            accepted = 0
+            for sample in sampled:
+                prepared = self._prepare_rl_sample(sample)
+                if self.research is not None:
+                    self.research.emit("trainer_sample_prepared", sample_id=sample.telemetry_id,
+                        response_tokens=sum(end - start for start, end in sample.response_spans),
+                        accepted=prepared is not None)
+                if prepared is not None:
+                    collected.append(prepared)
+                    accepted += 1
+            if len(collected) == quota:
+                break
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError(
+                    "Timed out sampling the fixed episode batch: "
+                    f"rank={self.rank} collected={len(collected)} quota={quota}"
+                )
+            if accepted == 0:
+                time.sleep(self.args.replay_wait_sleep_seconds)
+        return collected
+
+    def _next_varlen_cpu_pack(
+        self,
+        trainer_optimizer_step: int,
+    ) -> PreparedVarlenPack:
+        """Prepare one Varlen pack for the legacy fixed-pack mode."""
+        replay_stats = self._wait_for_replay_warmup()
         candidate_target = self.args.train_pack_candidate_pool_size
         deadline = None
         if self.args.replay_sample_timeout_seconds > 0:
             deadline = time.monotonic() + self.args.replay_sample_timeout_seconds
 
         while not self.pending_prepared_samples:
+            research_fetch_start = time.monotonic_ns()
             sampled = ray.get(self.replay_buffer.sample.remote(candidate_target))
+            if self.research is not None:
+                self.research.emit("trainer_data_wait", phase="sample_rpc", seconds=(time.monotonic_ns() - research_fetch_start) / 1e9)
             replay_stats = self.get_replay_stats()
             for sample in sampled:
                 prepared_sample = self._prepare_rl_sample(sample)
+                if self.research is not None:
+                    self.research.emit("trainer_sample_prepared", sample_id=sample.telemetry_id,
+                        response_tokens=sum(end - start for start, end in sample.response_spans),
+                        accepted=prepared_sample is not None)
                 if prepared_sample is None:
                     continue
                 self.pending_prepared_samples.append(prepared_sample)
@@ -1713,8 +1882,16 @@ class FSDPTrainWorker:
                     f"stats={replay_stats}"
                 )
             time.sleep(self.args.replay_wait_sleep_seconds)
+            if self.research is not None:
+                self.research.emit("trainer_data_wait", phase="empty_replay_sleep", seconds=self.args.replay_wait_sleep_seconds)
 
         collected = self._select_varlen_pack()
+        return self._make_prepared_varlen_pack(collected, trainer_optimizer_step)
+
+    def _make_prepared_varlen_pack(
+        self, collected: List[RLSample], trainer_optimizer_step: int,
+    ) -> PreparedVarlenPack:
+        """Collate real samples while preserving targets and telemetry."""
         batch = self._collate_prepared_rl_samples(
             collected,
             move_to_device=False,
@@ -1727,7 +1904,7 @@ class FSDPTrainWorker:
         max_seqlen = max(len(sample.input_ids) for sample in collected)
         version_lag_sum, sample_count = self._version_lag_stats(
             collected,
-            trainer_version,
+            trainer_optimizer_step,
         )
         return PreparedVarlenPack(
             batch=batch,
@@ -1737,6 +1914,9 @@ class FSDPTrainWorker:
             version_lag_sum=version_lag_sum,
             sample_count=sample_count,
             valid_trajectory_count=valid_trajectory_count,
+            telemetry_samples=tuple((sample.telemetry_id, sample.created_monotonic_ns,
+                                     sum(end - start for start, end in sample.response_spans)) for sample in collected)
+                              if self.research is not None else (),
         )
 
     def _compute_rl_loss(
@@ -1864,38 +2044,37 @@ class FSDPTrainWorker:
             ).pack()
         return loss, {"reduction_stats": reduction_stats}
 
-    def _forward_ppo_token_view(
+    @staticmethod
+    def _ppo_packed_forward_kwargs(
+        batch: Dict[str, torch.Tensor], max_seqlen: int,
+    ) -> Dict[str, Any]:
+        return {
+            "input_ids": batch["input_ids"],
+            "position_ids": batch["position_ids"],
+            "attention_mask": None,
+            "cu_seq_lens_q": batch["cu_seqlens"],
+            "cu_seq_lens_k": batch["cu_seqlens"],
+            "max_length_q": int(max_seqlen),
+            "max_length_k": int(max_seqlen),
+        }
+
+    def _forward_separate_critic(
         self,
         batch: Dict[str, torch.Tensor],
-        *,
-        max_seqlen: int,
-    ) -> PPOFlatTokenView:
-        if self.value_head is None:
-            raise RuntimeError("PPO forward requires an initialized Value Head.")
-        target_indices = batch["target_indices"]
-        response_sample_indices = batch["response_sample_indices"]
-        response_columns = batch["response_selected_columns"]
+        model_kwargs: Dict[str, Any],
+    ) -> PPOValueView:
+        output = self.critic_backbone(
+            **model_kwargs, use_cache=False, return_dict=True, output_hidden_states=False,
+        )
+        selected_hidden = output.last_hidden_state[:, batch["selected_positions"]]
+        return self._ppo_value_view(batch, selected_hidden)
+
+    def _ppo_value_view(
+        self, batch: Dict[str, torch.Tensor], selected_hidden: torch.Tensor,
+    ) -> PPOValueView:
         bootstrap_sample_indices = batch["bootstrap_sample_indices"]
         bootstrap_columns = batch["bootstrap_selected_columns"]
-        outputs, selected_hidden = run_selected_causal_lm_forward(
-            self.model,
-            selected_positions=batch["selected_positions"],
-            model_kwargs={
-                "input_ids": batch["input_ids"],
-                "position_ids": batch["position_ids"],
-                "attention_mask": None,
-                "cu_seq_lens_q": batch["cu_seqlens"],
-                "cu_seq_lens_k": batch["cu_seqlens"],
-                "max_length_q": int(max_seqlen),
-                "max_length_k": int(max_seqlen),
-            },
-        )
-        valid_logits = outputs.logits[0, response_columns]
-        current_logprobs = _compute_token_logprobs_fp32(
-            valid_logits,
-            batch["input_ids"][0, target_indices],
-        )
-        response_hidden = selected_hidden[0, response_columns]
+        response_hidden = selected_hidden[0, batch["response_selected_columns"]]
         if bootstrap_columns.numel() > 0:
             bootstrap_hidden = selected_hidden[0, bootstrap_columns]
         else:
@@ -1925,20 +2104,76 @@ class FSDPTrainWorker:
                 response_value_count:
             ]
             bootstrap_mask[bootstrap_sample_indices] = True
-        old_logprobs = batch["response_logprobs"].float()
-        rewards = batch["response_rewards"].float()
-        return PPOFlatTokenView(
-            current_logprobs=current_logprobs,
-            old_logprobs=old_logprobs,
+        return PPOValueView(
             current_values=current_values,
-            rewards=rewards,
+            rewards=batch["response_rewards"].float(),
             terminated=batch["response_terminated"],
             truncated=batch["response_truncated"],
-            response_sample_indices=response_sample_indices,
+            response_sample_indices=batch["response_sample_indices"],
             response_ordinals=batch["response_ordinals"],
             response_counts=batch["response_counts"],
             bootstrap_values=bootstrap_values,
             bootstrap_mask=bootstrap_mask,
+            action_end_mask=batch.get("response_action_ends"),
+        )
+
+    def _forward_ppo_token_view(
+        self,
+        batch: Dict[str, torch.Tensor],
+        *,
+        max_seqlen: int,
+        frozen_critic_rng: FrozenPPOTargets | None = None,
+    ) -> PPOFlatTokenView:
+        if self.value_head is None:
+            raise RuntimeError("PPO forward requires an initialized Value Head.")
+        model_kwargs = self._ppo_packed_forward_kwargs(batch, max_seqlen)
+        if getattr(self, "critic_backbone", None) is None:
+            outputs, selected_hidden = run_selected_causal_lm_forward(
+                self.model, selected_positions=batch["selected_positions"],
+                model_kwargs=model_kwargs,
+            )
+            logits = outputs.logits
+            valid_logits = logits[0, batch["response_selected_columns"]]
+            values = self._ppo_value_view(batch, selected_hidden)
+        else:
+            if frozen_critic_rng is None:
+                values = self._forward_separate_critic(batch, model_kwargs)
+            else:
+                # Replay the critic prepass including dropout. Actor random
+                # draws continue independently across the optimizer window.
+                devices = [self.device] if self.device.type == "cuda" else []
+                with torch.random.fork_rng(devices=devices):
+                    self._restore_ppo_rng_state(
+                        self.device, frozen_critic_rng.cpu_rng_state,
+                        frozen_critic_rng.cuda_rng_state,
+                    )
+                    values = self._forward_separate_critic(batch, model_kwargs)
+            outputs = self.model(
+                **model_kwargs, logits_to_keep=batch["target_indices"] - 1,
+                use_cache=False, return_dict=True, output_hidden_states=False,
+            )
+            logits = outputs.logits
+            valid_logits = logits[0]
+
+        current_logprobs = _compute_token_logprobs_fp32(
+            valid_logits, batch["input_ids"][0, batch["target_indices"]],
+        )
+        model_outputs_finite = None
+        if getattr(self.args, "token_level_filter", False):
+            # Check before masking: a nonfinite softmax/model graph cannot
+            # be repaired by multiplying its direct token loss by zero.
+            finite_chunks = [
+                torch.isfinite(chunk).all()
+                for chunk in logits.detach().reshape(-1).split(1 << 24)
+            ]
+            finite_chunks.append(torch.isfinite(values.current_values.detach()).all())
+            finite_chunks.append(torch.isfinite(values.bootstrap_values.detach()).all())
+            model_outputs_finite = torch.stack(finite_chunks).all()
+        return PPOFlatTokenView(
+            current_logprobs=current_logprobs,
+            old_logprobs=batch["response_logprobs"].float(),
+            **vars(values),
+            model_outputs_finite=model_outputs_finite,
         )
 
     @staticmethod
@@ -1957,6 +2192,10 @@ class FSDPTrainWorker:
             "response_sample_indices": view.response_sample_indices,
             "response_ordinals": view.response_ordinals,
         }
+        if view.action_end_mask is not None:
+            flat_fields["action_end_mask"] = view.action_end_mask
+            if view.action_end_mask.dtype != torch.bool:
+                raise RuntimeError("PPO action end mask must use bool dtype.")
         for name, tensor in flat_fields.items():
             if tensor.ndim != 1 or tensor.numel() != num_tokens:
                 raise RuntimeError(
@@ -2018,6 +2257,11 @@ class FSDPTrainWorker:
                 "Every PPO sample must have exactly one boundary on its "
                 "final response token."
             )
+        if (
+            view.action_end_mask is not None
+            and (expected_final & ~view.action_end_mask).any()
+        ):
+            raise RuntimeError("Every PPO episode boundary must end an action.")
         final_truncated = torch.zeros_like(view.bootstrap_mask)
         final_sample_indices = view.response_sample_indices[expected_final]
         final_truncated[final_sample_indices] = (
@@ -2030,7 +2274,7 @@ class FSDPTrainWorker:
 
     def _compute_ppo_raw_targets_unchecked(
         self,
-        view: PPOFlatTokenView,
+        view: PPOValueView,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Compute targets for a CPU-validated, internally derived view."""
         sample_count = int(view.response_counts.numel())
@@ -2070,6 +2314,13 @@ class FSDPTrainWorker:
             view.response_sample_indices,
             view.response_ordinals,
         ] = view.truncated
+        dense_action_end_mask = None
+        if view.action_end_mask is not None:
+            dense_action_end_mask = torch.zeros_like(dense_valid_mask)
+            dense_action_end_mask[
+                view.response_sample_indices,
+                view.response_ordinals,
+            ] = view.action_end_mask
         dense_advantages, dense_returns, _ = (
             _compute_batched_token_gae_unchecked(
                 rewards=dense_rewards,
@@ -2080,6 +2331,7 @@ class FSDPTrainWorker:
                 bootstrap_values=view.bootstrap_values,
                 gamma=self.args.gae_gamma,
                 gae_lambda=self.args.gae_lambda,
+                action_end_mask=dense_action_end_mask,
             )
         )
         raw_advantages = dense_advantages[
@@ -2193,6 +2445,31 @@ class FSDPTrainWorker:
                 f"value shape {tuple(expected_shape)}."
             )
 
+    def _observe_ppo_raw_kl(self, view: PPOFlatTokenView) -> None:
+        monitor = getattr(self, "_ppo_raw_kl_state", None)
+        if monitor is not None:
+            # Keep diagnostics independent of the safe, masked policy
+            # log-ratio. Both estimators see every response token.
+            raw_logratio = (
+                view.current_logprobs.detach().double()
+                - view.old_logprobs.detach().double()
+            )
+            monitor.observe(raw_logratio)
+
+    def _ppo_window_should_stop(self, view: PPOFlatTokenView) -> bool:
+        guard = getattr(self, "_ppo_early_stop_state", None)
+        if guard is None:
+            return False
+        guard.observe(view.current_logprobs, view.old_logprobs, group=self.loss_pg)
+        return guard.stop_ppo
+
+    def _zero_ppo_loss(self, view: PPOFlatTokenView) -> Tuple[torch.Tensor, torch.Tensor]:
+        # Every FSDP root participates in backward for a discarded joint update.
+        return (
+            graph_zero(view.current_logprobs, view.current_values, view.bootstrap_values),
+            PPOReductionStats.zeros(self.device),
+        )
+
     def _compute_ppo_loss_from_targets_unchecked(
         self,
         view: PPOFlatTokenView,
@@ -2200,13 +2477,47 @@ class FSDPTrainWorker:
         raw_advantages: torch.Tensor,
         actor_advantages: torch.Tensor,
         returns: torch.Tensor,
+        check_early_stop: bool = True,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Compute loss for targets derived from a validated PPO pack."""
+        if check_early_stop:
+            self._observe_ppo_raw_kl(view)
+            if self._ppo_window_should_stop(view):
+                return self._zero_ppo_loss(view)
         raw_advantages = raw_advantages.detach().float()
         actor_advantages = actor_advantages.detach().float()
         returns = returns.detach().float()
 
-        valid_log_ratio = view.current_logprobs.float() - view.old_logprobs.float()
+        token_filter = getattr(self, "_ppo_token_filter_state", None)
+        keep = None
+        current_logprobs = view.current_logprobs.float()
+        old_logprobs = view.old_logprobs.float()
+        # Preserve the original differentiable ratio for KL regularization.
+        # The token filter only masks the policy objective below.
+        raw_log_ratio = current_logprobs - old_logprobs
+        if token_filter is not None:
+            keep = token_filter.observe(view.current_logprobs, view.old_logprobs)
+            finite_inputs = [
+                torch.isfinite(tensor).all()
+                for tensor in (
+                    view.current_values, view.bootstrap_values,
+                    raw_advantages, actor_advantages[keep], returns,
+                )
+            ]
+            if view.model_outputs_finite is not None:
+                finite_inputs.append(view.model_outputs_finite)
+            if not torch.stack(finite_inputs).all():
+                token_filter.invalidate()
+                return self._zero_ppo_loss(view)
+            if not (torch.isfinite(current_logprobs) & torch.isfinite(old_logprobs)).all():
+                return self._zero_ppo_loss(view)
+            # Sanitize the policy path before subtraction/exp, preserving
+            # token positions and the original trajectory denominators.
+            current_logprobs = torch.where(keep, current_logprobs, 0.0)
+            old_logprobs = torch.where(keep, old_logprobs, 0.0)
+            actor_advantages = torch.where(keep, actor_advantages, 0.0)
+
+        valid_log_ratio = current_logprobs - old_logprobs
         valid_ratio = torch.exp(valid_log_ratio)
         if self.args.clip_mode == "ppo":
             surrogate_1 = valid_ratio * actor_advantages
@@ -2262,7 +2573,11 @@ class FSDPTrainWorker:
                 sample_count,
             )
         )
-        old_new_kl = valid_ratio - 1.0 - valid_log_ratio
+        # Every original response token retains its KL gradient, including
+        # tokens excluded from the policy objective. expm1 is stable near 0.
+        old_new_kl = torch.expm1(raw_log_ratio) - raw_log_ratio
+        if keep is not None:
+            clipped_mask = clipped_mask & keep
         kl_trajectory_sum, kl_token_sum, _ = (
             sum_token_values_by_trajectory(
                 old_new_kl.float(),
@@ -2275,19 +2590,22 @@ class FSDPTrainWorker:
             + self.args.value_loss_coef * value_loss_trajectory_sum
             + self.args.old_new_kl_coef * kl_trajectory_sum
         )
-        _raise_if_nonfinite_tensors(
-            [
-                ("old_logprobs", view.old_logprobs),
-                ("raw_advantages", raw_advantages),
-                ("actor_advantages", actor_advantages),
-                ("returns", returns),
-                ("ratio", valid_ratio),
-                ("value_loss", value_loss_tokens),
-                ("old_new_kl", old_new_kl),
-                ("loss", trajectory_loss_sum),
-            ],
-            context="PPO ratio/loss",
-        )
+        loss_inputs = [
+            ("old_logprobs", view.old_logprobs),
+            ("raw_advantages", raw_advantages),
+            ("actor_advantages", actor_advantages),
+            ("returns", returns),
+            ("ratio", valid_ratio),
+            ("value_loss", value_loss_tokens),
+            ("old_new_kl", old_new_kl),
+            ("loss", trajectory_loss_sum),
+        ]
+        if token_filter is not None:
+            if not torch.stack([torch.isfinite(tensor).all() for _, tensor in loss_inputs]).all():
+                token_filter.invalidate()
+                return self._zero_ppo_loss(view)
+        else:
+            _raise_if_nonfinite_tensors(loss_inputs, context="PPO ratio/loss")
 
         with torch.no_grad():
             values_detached = view.current_values.detach().float()
@@ -2322,6 +2640,9 @@ class FSDPTrainWorker:
         ema_scale: float | None = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Hot-path PPO objective for a CPU-validated packed batch."""
+        self._observe_ppo_raw_kl(view)
+        if self._ppo_window_should_stop(view):
+            return self._zero_ppo_loss(view)
         mode = self.args.ppo_advantage_normalization
         if mode == "optimizer_window":
             raise RuntimeError(
@@ -2350,6 +2671,7 @@ class FSDPTrainWorker:
             raw_advantages=raw_advantages,
             actor_advantages=actor_advantages,
             returns=returns,
+            check_early_stop=False,
         )
 
     def _compute_packed_ppo_reduction_sums(
@@ -2375,6 +2697,9 @@ class FSDPTrainWorker:
     ) -> None:
         """Validate PPO timeline metadata on CPU before any FSDP forward."""
         batch = prepared.batch
+        action_end_mask = batch.get("response_action_ends")
+        if getattr(self.args, "pbrs_reward", False) and action_end_mask is None:
+            raise ValueError("PBRS PPO packs require action boundaries.")
         target_indices = batch["target_indices"]
         valid_token_count = int(target_indices.numel())
         sample_count = int(batch["response_counts"].numel())
@@ -2396,36 +2721,52 @@ class FSDPTrainWorker:
             response_counts=batch["response_counts"].long(),
             bootstrap_values=bootstrap_values,
             bootstrap_mask=bootstrap_mask,
+            action_end_mask=action_end_mask,
         )
         self._validate_ppo_flat_token_view(view)
         self._validate_ppo_boundary_layout(view)
+        if getattr(self.args, "ppo_gae_mode", "jit") == "rollout":
+            for name in ("raw_advantages", "returns"):
+                target = batch.get(name)
+                if target is None or target.shape != zeros.shape or not torch.isfinite(target).all():
+                    raise ValueError(f"Rollout PPO pack requires finite response-aligned {name}.")
 
-    def _snapshot_ppo_forward_buffers(self) -> Dict[str, torch.Tensor]:
+    def _rollout_ppo_optimizer_window_moments(
+        self, window: List[PreparedVarlenPack], *, global_valid_token_count: int,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Read frozen replay advantages; no model prepass or historical EMA."""
+        local_moments = torch.zeros(3, dtype=torch.float64)
+        for prepared in window:
+            advantages = prepared.batch["raw_advantages"].double()
+            local_moments[0] += advantages.sum()
+            local_moments[1] += advantages.square().sum()
+            local_moments[2] += advantages.numel()
+        moments = local_moments.to(self.device)
+        dist.all_reduce(moments, op=dist.ReduceOp.SUM, group=self.loss_pg)
+        return self._finalize_ppo_advantage_moments(
+            moments, expected_count=global_valid_token_count,
+        )
+
+    def _ppo_prepass_named_buffers(self):
         if self.value_head is None:
             raise RuntimeError("PPO forward requires an initialized Value Head.")
-        snapshots = {}
-        for root_name, root in (
-            ("model", self.model),
-            ("value_head", self.value_head),
-        ):
+        critic = getattr(self, "critic_backbone", None)
+        backbone = ("model", self.model) if critic is None else ("critic_backbone", critic)
+        for root_name, root in (backbone, ("value_head", self.value_head)):
             for name, buffer in root.named_buffers():
-                snapshots[f"{root_name}.{name}"] = buffer.detach().clone()
-        return snapshots
+                yield f"{root_name}.{name}", buffer
+
+    def _snapshot_ppo_forward_buffers(self) -> Dict[str, torch.Tensor]:
+        return {
+            name: buffer.detach().clone()
+            for name, buffer in self._ppo_prepass_named_buffers()
+        }
 
     def _validate_ppo_forward_buffers_unchanged(
         self,
         snapshots: Dict[str, torch.Tensor],
     ) -> None:
-        if self.value_head is None:
-            raise RuntimeError("PPO forward requires an initialized Value Head.")
-        current = {
-            f"{root_name}.{name}": buffer
-            for root_name, root in (
-                ("model", self.model),
-                ("value_head", self.value_head),
-            )
-            for name, buffer in root.named_buffers()
-        }
+        current = dict(self._ppo_prepass_named_buffers())
         if current.keys() != snapshots.keys():
             raise RuntimeError(
                 "PPO forward changed the model buffer set; two-pass target "
@@ -2477,10 +2818,11 @@ class FSDPTrainWorker:
                     else None
                 )
                 with torch.no_grad():
-                    view = self._forward_ppo_token_view(
-                        batch,
-                        max_seqlen=prepared.max_seqlen,
-                    )
+                    if getattr(self, "critic_backbone", None) is None:
+                        view = self._forward_ppo_token_view(batch, max_seqlen=prepared.max_seqlen)
+                    else:
+                        model_kwargs = self._ppo_packed_forward_kwargs(batch, prepared.max_seqlen)
+                        view = self._forward_separate_critic(batch, model_kwargs)
                     raw_advantages, returns = (
                         self._compute_ppo_raw_targets_unchecked(view)
                     )
@@ -2550,18 +2892,59 @@ class FSDPTrainWorker:
             advantage_std,
         )
 
+    def _prepare_fixed_episode_window(
+        self, trainer_optimizer_step: int,
+    ) -> List[PreparedVarlenPack]:
+        """Pack an exact episode quota and align nonempty packs across ranks."""
+        samples = None
+        indices = None
+        local_error = None
+        try:
+            samples = self._sample_fixed_episode_batch()
+            indices = pack_sequence_indices(
+                [len(sample.input_ids) for sample in samples],
+                token_budget=self.args.train_token_budget,
+                max_sequences=self.args.train_max_sequences_per_pack,
+            )
+        except Exception as exc:
+            local_error = repr(exc)
+            print(f"[rank {self.rank}] Fixed episode sampling/packing failed: {local_error}")
+
+        # No rank may enter the pack-count collective if a peer failed while
+        # sampling/packing. The enclosing window also coordinates collation
+        # errors after the MAX collective.
+        success = torch.tensor(int(local_error is None), device=self.device, dtype=torch.int32)
+        dist.all_reduce(success, op=dist.ReduceOp.MIN, group=self.loss_pg)
+        if int(success.item()) != 1:
+            raise RuntimeError("A rank failed to sample/pack its fixed episode quota; see per-rank logs.")
+        assert samples is not None and indices is not None
+        pack_count = torch.tensor(len(indices), device=self.device, dtype=torch.int64)
+        dist.all_reduce(pack_count, op=dist.ReduceOp.MAX, group=self.loss_pg)
+        indices = split_packs_to_count(
+            indices, int(pack_count.item()), [len(sample.input_ids) for sample in samples],
+        )
+        # Equal per-rank episode quotas guarantee every rank can split up to
+        # the maximum pack count, without dummy samples or duplicate losses.
+        return [
+            self._make_prepared_varlen_pack([samples[index] for index in pack], trainer_optimizer_step)
+            for pack in indices
+        ]
+
     def _prepare_varlen_optimizer_window(
         self,
-        trainer_version: float,
+        trainer_optimizer_step: int,
     ) -> List[PreparedVarlenPack]:
-        """Prepare a fixed-size CPU window and synchronize preparation errors."""
+        """Prepare a CPU optimizer window and synchronize preparation errors."""
         window = None
         local_error = None
         try:
-            window = [
-                self._next_varlen_cpu_pack(trainer_version)
-                for _ in range(self.args.grad_accum_steps)
-            ]
+            if getattr(self.args, "global_batch_size", None) is not None:
+                window = self._prepare_fixed_episode_window(trainer_optimizer_step)
+            else:
+                window = [
+                    self._next_varlen_cpu_pack(trainer_optimizer_step)
+                    for _ in range(self.args.grad_accum_steps)
+                ]
             if self.args.rl_algorithm == "ppo":
                 for prepared in window:
                     self._validate_prepared_packed_ppo_batch(prepared)
@@ -2588,6 +2971,10 @@ class FSDPTrainWorker:
                 "optimizer window; see per-rank logs for the original error."
             )
         assert window is not None
+        if self.research is not None:
+            self.research.emit("training_window_ready", optimizer_step=self.optimizer_step + 1,
+                               train_window_step=getattr(self, "train_window_step", 0) + 1,
+                               samples=[item for pack in window for item in pack.telemetry_samples])
         return window
 
     def _reduce_varlen_window_counts(
@@ -2612,6 +2999,12 @@ class FSDPTrainWorker:
         valid_tokens, valid_trajectories, packed_tokens = (
             int(value) for value in global_counts.tolist()
         )
+        expected_trajectories = getattr(self.args, "global_batch_size", None)
+        if expected_trajectories is not None and valid_trajectories != expected_trajectories:
+            raise RuntimeError(
+                "Fixed episode batch size mismatch: "
+                f"expected={expected_trajectories} actual={valid_trajectories}"
+            )
         return (
             valid_tokens,
             valid_trajectories,
@@ -2623,10 +3016,27 @@ class FSDPTrainWorker:
 
     def _run_ppo_optimizer_step(
         self,
-        trainer_version: float,
+        trainer_optimizer_step: int,
+    ) -> Dict[str, object]:
+        """Run one attempt; never leak a guard into a target prepass/window."""
+        threshold = getattr(self.args, "early_stop_kl", 0.0)
+        token_level_filter = getattr(self.args, "token_level_filter", False)
+        guard = K2EarlyStopState(threshold) if threshold > 0 and not token_level_filter else None
+        self._ppo_early_stop_state = None
+        self._ppo_token_filter_state = None
+        self._ppo_raw_kl_state = None
+        try:
+            return self._run_ppo_optimizer_window(trainer_optimizer_step, guard)
+        finally:
+            self._ppo_early_stop_state = None
+            self._ppo_token_filter_state = None
+            self._ppo_raw_kl_state = None
+
+    def _run_ppo_optimizer_window(
+        self, trainer_optimizer_step: int, guard: K2EarlyStopState | None,
     ) -> Dict[str, object]:
         """Run one globally trajectory-normalized packed PPO optimizer step."""
-        window = self._prepare_varlen_optimizer_window(trainer_version)
+        window = self._prepare_varlen_optimizer_window(trainer_optimizer_step)
         (
             global_valid_token_count,
             global_valid_trajectory_count,
@@ -2643,10 +3053,13 @@ class FSDPTrainWorker:
                 "trajectories."
             )
 
+        rollout_gae = getattr(self.args, "ppo_gae_mode", "jit") == "rollout"
         normalization_mode = self.args.ppo_advantage_normalization
         ema_mode = normalization_mode in ("ema_rms", "ema_zscore")
-        ema_mean = self.ppo_adv_ema_mean
-        ema_variance = self.ppo_adv_ema_variance
+        if rollout_gae and normalization_mode != "optimizer_window":
+            raise ValueError("Rollout GAE requires optimizer_window normalization.")
+        ema_mean = None if rollout_gae else self.ppo_adv_ema_mean
+        ema_variance = None if rollout_gae else self.ppo_adv_ema_variance
         if (ema_mean is None) != (ema_variance is None):
             raise RuntimeError(
                 "PPO advantage EMA mean and variance must be initialized "
@@ -2679,7 +3092,11 @@ class FSDPTrainWorker:
         frozen_window = None
         advantage_mean = None
         advantage_std = None
-        if use_optimizer_window:
+        if rollout_gae:
+            advantage_mean, advantage_std = self._rollout_ppo_optimizer_window_moments(
+                window, global_valid_token_count=global_valid_token_count,
+            )
+        elif use_optimizer_window:
             (
                 frozen_window,
                 advantage_mean,
@@ -2689,6 +3106,16 @@ class FSDPTrainWorker:
                 global_valid_token_count=global_valid_token_count,
             )
 
+        # Target prepasses do not backpropagate or consume guard observations.
+        # Exactly one observation is made for each actual training pack.
+        self._ppo_early_stop_state = guard
+        token_filter = (
+            K2TokenFilterState(getattr(self.args, "token_filter_kl_threshold", 0.01))
+            if getattr(self.args, "token_level_filter", False) else None
+        )
+        self._ppo_token_filter_state = token_filter
+        raw_kl_monitor = RawTokenKLState()
+        self._ppo_raw_kl_state = raw_kl_monitor
         local_reduction_stats = PPOReductionStats.zeros(self.device)
         local_version_stats = torch.zeros(
             2,
@@ -2697,26 +3124,30 @@ class FSDPTrainWorker:
         )
         for pack_index, prepared in enumerate(window):
             batch = move_batch_to_device(prepared.batch, self.device)
-            if frozen_window is not None:
-                frozen = frozen_window[pack_index]
-                self._restore_ppo_rng_state(
-                    self.device,
-                    frozen.cpu_rng_state,
-                    frozen.cuda_rng_state,
-                )
+            if rollout_gae or frozen_window is not None:
+                replay_kwargs = {}
+                if frozen_window is not None:
+                    frozen = frozen_window[pack_index]
+                    if getattr(self, "critic_backbone", None) is None:
+                        self._restore_ppo_rng_state(
+                            self.device, frozen.cpu_rng_state, frozen.cuda_rng_state,
+                        )
+                    else:
+                        replay_kwargs["frozen_critic_rng"] = frozen
                 view = self._forward_ppo_token_view(
-                    batch,
-                    max_seqlen=prepared.max_seqlen,
+                    batch, max_seqlen=prepared.max_seqlen, **replay_kwargs,
                 )
-                self._validate_frozen_ppo_targets(view, frozen)
-                raw_advantages = frozen.raw_advantages.to(
-                    device=self.device,
-                    dtype=torch.float32,
-                )
-                returns = frozen.returns.to(
-                    device=self.device,
-                    dtype=torch.float32,
-                )
+                if rollout_gae:
+                    raw_advantages = batch["raw_advantages"]
+                    returns = batch["returns"]
+                else:
+                    self._validate_frozen_ppo_targets(view, frozen)
+                    raw_advantages = frozen.raw_advantages.to(
+                        device=self.device, dtype=torch.float32,
+                    )
+                    returns = frozen.returns.to(
+                        device=self.device, dtype=torch.float32,
+                    )
                 assert advantage_mean is not None
                 assert advantage_std is not None
                 actor_advantages = self._normalize_ppo_advantages(
@@ -2752,8 +3183,10 @@ class FSDPTrainWorker:
             local_version_stats[1] += prepared.sample_count
             self.train_micro_step += 1
             del batch, trajectory_loss_sum, reduction_stats, backward_loss
-            if frozen_window is not None:
-                del view, raw_advantages, actor_advantages, returns, frozen
+            if rollout_gae or frozen_window is not None:
+                del view, raw_advantages, actor_advantages, returns
+                if frozen_window is not None:
+                    del frozen
 
         dist.all_reduce(
             local_reduction_stats,
@@ -2769,6 +3202,61 @@ class FSDPTrainWorker:
         stats = PPOReductionStats.unpack(
             local_reduction_stats
         ).to_float_dict()
+        filter_metrics = token_filter.finalize(group=self.loss_pg) if token_filter is not None else {}
+        raw_kl_metrics = raw_kl_monitor.finalize(group=self.loss_pg)
+        if raw_kl_metrics["raw_kl_token_count"] != global_valid_token_count:
+            raise RuntimeError(
+                "Raw PPO KL response-token count does not match the optimizer window: "
+                f"{raw_kl_metrics['raw_kl_token_count']} != {global_valid_token_count}."
+            )
+        token_filter_discard = token_filter is not None and (
+            token_filter.nonfinite_tokens > 0 or token_filter.invalid_microbatches > 0
+            or (
+                token_filter.kept_tokens == 0
+                and self.args.value_loss_coef == 0
+                and self.args.old_new_kl_coef == 0
+            )
+        )
+        monitoring_metrics = {
+            **(guard.metrics() if guard is not None else {}),
+            **filter_metrics,
+            **raw_kl_metrics,
+            "k2_kl": raw_kl_metrics["raw_k2_kl"],
+            "k3_kl": raw_kl_metrics["raw_k3_kl"],
+        }
+        if token_filter is not None:
+            monitoring_metrics["early_stop"] = 0.0
+        if (guard is not None and guard.stop_ppo) or token_filter_discard:
+            # Zero backward does not erase gradients accumulated before the
+            # trigger. Clear the whole window and never enter AdamW/LR/EMA.
+            self.optimizer.zero_grad(set_to_none=True)
+            ep_metrics = self._reduce_ep_dispatch_metrics()
+            if self.research is not None:
+                self.research.emit("optimizer_discarded", optimizer_step=self.optimizer_step,
+                    train_window_step=getattr(self, "train_window_step", 0) + 1,
+                    response_tokens=sum(pack.valid_token_count for pack in window),
+                    trajectories=sum(pack.valid_trajectory_count for pack in window),
+                    **monitoring_metrics)
+            if self.rank == 0:
+                reason = (
+                    f"K2_max_microbatch={guard.max_microbatch_kl:.6g} threshold={guard.threshold:.6g}"
+                    if guard is not None else
+                    f"token_filter kept={token_filter.kept_tokens} "
+                    f"nonfinite={token_filter.nonfinite_tokens} invalid={token_filter.invalid_microbatches}"
+                )
+                print(f"[train] Discarded PPO window: {reason}; optimizer/LR/EMA unchanged.")
+            return {
+                **pack_stats, **ep_metrics, **monitoring_metrics,
+                "optimizer_step_skipped": 1.0,
+                "global_ppo_stats": {name: 0.0 for name in PPOReductionStats.names()},
+                "global_valid_token_count": float(global_valid_token_count),
+                "global_valid_trajectory_count": float(global_valid_trajectory_count),
+                "global_version_lag_sum": float(local_version_stats[0].item()),
+                "global_sample_count": float(local_version_stats[1].item()),
+                "value_loss_mean": 0.0, "loss_mean": 0.0,
+                "kl_trajectory_mean": 0.0, "kl_token_mean": 0.0, "clip_fraction": 0.0,
+                "current_lr": self.optimizer.param_groups[0]["lr"],
+            }
         stats_valid_trajectory_count = int(
             stats["valid_trajectory_count"]
         )
@@ -2833,6 +3321,12 @@ class FSDPTrainWorker:
 
         ep_metrics = self._reduce_ep_dispatch_metrics()
         current_lr = self._finalize_optimizer_step()
+        if self.research is not None:
+            self.research.emit("optimizer_committed", optimizer_step=self.optimizer_step,
+                               train_window_step=getattr(self, "train_window_step", 0) + 1,
+                               response_tokens=sum(pack.valid_token_count for pack in window),
+                               trajectories=sum(pack.valid_trajectory_count for pack in window),
+                               samples=[item for pack in window for item in pack.telemetry_samples])
         if ema_mode:
             assert candidate_ema_mean is not None
             assert candidate_ema_variance is not None
@@ -2857,6 +3351,8 @@ class FSDPTrainWorker:
         return {
             **pack_stats,
             **ep_metrics,
+            **monitoring_metrics,
+            "optimizer_step_skipped": 0.0,
             "global_ppo_stats": stats,
             "global_valid_token_count": token_count,
             "global_valid_trajectory_count": trajectory_count,
@@ -2876,10 +3372,10 @@ class FSDPTrainWorker:
 
     def _run_grpo_optimizer_step(
         self,
-        trainer_version: float,
+        trainer_optimizer_step: int,
     ) -> Dict[str, float]:
         """Run one globally trajectory-normalized packed GRPO step."""
-        window = self._prepare_varlen_optimizer_window(trainer_version)
+        window = self._prepare_varlen_optimizer_window(trainer_optimizer_step)
         (
             global_valid_token_count,
             global_valid_trajectory_count,
@@ -2992,31 +3488,55 @@ class FSDPTrainWorker:
     def train_until_next_sync(
         self,
         num_optimizer_steps: int = 100,
+        trainer_version: int | None = None,
     ) -> Dict[str, float]:
-        """Train through one sync segment using the algorithm-specific path."""
+        """Attempt at most one bounded segment; count only committed updates."""
         if num_optimizer_steps < 1:
             raise ValueError("num_optimizer_steps must be >= 1")
         start_optimizer_step = self.optimizer_step
+        self.train_window_step = getattr(self, "train_window_step", 0)
+        start_window_step = self.train_window_step
+        # The caller has already published these weights. Callers that omit the
+        # version publish once before each segment, starting at version zero.
+        if trainer_version is None:
+            trainer_version = len(self.published_optimizer_steps)
+        self.published_optimizer_steps.setdefault(trainer_version, start_optimizer_step)
+        stop_after_steps = getattr(self.args, "stop_after_steps", 0)
         target_optimizer_step = min(
             self.optimizer_step + num_optimizer_steps,
             self.args.max_steps,
+            stop_after_steps if stop_after_steps > 0 else self.args.max_steps,
         )
         global_steps = []
         aggregate_ppo_stats = {
             name: 0.0 for name in PPOReductionStats.names()
         }
-        while self.optimizer_step < target_optimizer_step:
-            trainer_version = (
-                self.optimizer_step / self.args.sync_every_optimizer_steps
-            )
+        for _ in range(num_optimizer_steps):
+            if self.optimizer_step >= target_optimizer_step:
+                break
             if self.args.rl_algorithm == "ppo":
-                step_stats = self._run_ppo_optimizer_step(trainer_version)
+                step_stats = self._run_ppo_optimizer_step(self.optimizer_step)
             else:
-                step_stats = self._run_grpo_optimizer_step(trainer_version)
-            if self.args.rl_algorithm == "ppo":
+                step_stats = self._run_grpo_optimizer_step(self.optimizer_step)
+            self.train_window_step += 1
+            if getattr(self.args, "separate_critic_backbone", False) and self.train_window_step <= 3:
+                print(
+                    f"[train] rank={self.rank} window={self.train_window_step} "
+                    f"peak_allocated={torch.cuda.max_memory_allocated(self.device) / 1024**3:.2f}GiB "
+                    f"peak_reserved={torch.cuda.max_memory_reserved(self.device) / 1024**3:.2f}GiB"
+                )
+            skipped = bool(step_stats.get("optimizer_step_skipped", False))
+            if self.args.rl_algorithm == "ppo" and not skipped:
                 for name, value in step_stats["global_ppo_stats"].items():
                     aggregate_ppo_stats[name] += value
             global_steps.append(step_stats)
+            if self.rank == 0 and os.environ.get("TW_EVENT_DIR"):
+                from framework_benchmark.events import emit
+                emit({"kind": "optimizer_discard" if skipped else "optimizer_commit", "episode_id": "optimizer",
+                      "optimizer_step": self.optimizer_step,
+                      "train_window_step": self.train_window_step,
+                      "response_token_uses": int(step_stats["global_valid_token_count"]),
+                      "metrics": step_stats})
             if (
                 self.rank == 0
                 and self.optimizer_step % self.args.log_every == 0
@@ -3038,16 +3558,33 @@ class FSDPTrainWorker:
                     if self.expert_parallel_setup is not None
                     else ""
                 )
+                token_filter_text = (
+                    f" token_filter_kept={step_stats['token_filter/kept_tokens']:.0f}"
+                    f" token_filter_masked_fraction={step_stats['token_filter/masked_fraction']:.4f}"
+                    if "token_filter/kept_tokens" in step_stats else ""
+                )
+                raw_kl_text = (
+                    f" raw_k2_kl={step_stats['raw_k2_kl']:.6g}"
+                    f" raw_k3_kl={step_stats['raw_k3_kl']:.6g}"
+                    if "raw_k2_kl" in step_stats else ""
+                )
                 print(
                     "[train] "
+                    f"train_window_step={self.train_window_step} "
                     f"optimizer_step={self.optimizer_step} "
+                    f"early_stop={int(step_stats.get('early_stop', 0))} "
+                    f"optimizer_step_skipped={int(skipped)} "
                     f"loss={step_stats['loss_mean']:.6f}"
                     f"{value_text} "
                     f"{trajectory_kl_text} "
                     f"kl_token_mean={step_stats['kl_token_mean']:.6f} "
                     f"clip_frac={step_stats['clip_fraction']:.4f} "
                     f"tokens={step_stats['global_valid_token_count']:.0f} "
+                    f"episode_uses={step_stats['global_valid_trajectory_count']:.0f} "
+                    f"microbatches_per_rank={step_stats['global_pack_count'] / self.fsdp_world_size:.0f} "
                     f"lr={step_stats['current_lr']:.8g}"
+                    f"{token_filter_text}"
+                    f"{raw_kl_text}"
                     f"{ep_text}"
                 )
 
@@ -3055,25 +3592,67 @@ class FSDPTrainWorker:
             float(step["global_valid_token_count"])
             for step in global_steps
         )
-        version_lag_sum = sum(
-            float(step["global_version_lag_sum"])
-            for step in global_steps
-        )
-        sample_count = sum(
-            float(step["global_sample_count"])
-            for step in global_steps
-        )
+        committed_steps = [step for step in global_steps if not step.get("optimizer_step_skipped", False)]
+        version_lag_mean = sum(
+            float(step["global_version_lag_sum"]) / float(step["global_sample_count"])
+            for step in committed_steps
+        ) / max(len(committed_steps), 1)
         result = {
             "rank": self.rank,
+            "train_windows_run": self.train_window_step - start_window_step,
+            "train_window_step": self.train_window_step,
+            "skipped_windows": sum(bool(step.get("optimizer_step_skipped", False)) for step in global_steps),
             "optimizer_steps_run": self.optimizer_step - start_optimizer_step,
             "optimizer_step": self.optimizer_step,
             "reached_max_steps": self.optimizer_step >= self.args.max_steps,
-            "segment_valid_tokens": valid_tokens,
-            "segment_version_lag_mean": (
-                version_lag_sum / sample_count if sample_count else 0.0
+            "reached_stop_after_steps": (
+                stop_after_steps > 0 and self.optimizer_step >= stop_after_steps
             ),
+            "segment_valid_tokens": valid_tokens,
+            "segment_version_lag_mean": version_lag_mean,
             "learning_rate": self.optimizer.param_groups[0]["lr"],
         }
+        k2_tokens = sum(float(step["global_valid_token_count"]) for step in global_steps if "k2_kl" in step)
+        result["segment_k2_kl"] = (
+            sum(float(step["k2_kl"]) * float(step["global_valid_token_count"])
+                for step in global_steps if "k2_kl" in step) / k2_tokens
+            if k2_tokens else 0.0
+        )
+        raw_kl_steps = [step for step in global_steps if "raw_kl_token_count" in step]
+        raw_kl_tokens = sum(float(step["raw_kl_token_count"]) for step in raw_kl_steps)
+        result["segment_raw_kl_token_count"] = raw_kl_tokens
+        result["segment_raw_kl_nonfinite_tokens"] = sum(
+            int(step["raw_kl_nonfinite_tokens"]) for step in raw_kl_steps
+        )
+        result["segment_k3_kl"] = 0.0
+        if raw_kl_steps:
+            # Include rejected windows and weight both estimators by exactly
+            # the same original token counts, never by packs or trajectories.
+            for estimator in ("k2", "k3"):
+                result[f"segment_{estimator}_kl"] = sum(
+                    float(step[f"raw_{estimator}_kl"]) * float(step["raw_kl_token_count"])
+                    for step in raw_kl_steps
+                ) / max(raw_kl_tokens, 1.0)
+        result["segment_k2_kl_max_microbatch"] = max(
+            (float(step.get("k2_kl_max_microbatch", 0.0)) for step in global_steps), default=0.0,
+        )
+        result["segment_early_stop_fraction"] = sum(
+            bool(step.get("early_stop", step.get("optimizer_step_skipped", False)))
+            for step in global_steps
+        ) / max(len(global_steps), 1)
+        token_filter_steps = [step for step in global_steps if "token_filter/action_tokens" in step]
+        if token_filter_steps:
+            prefix = "token_filter/"
+            for name in ("action_tokens", "kept_tokens", "masked_tokens", "nonfinite_tokens", "invalid_microbatches"):
+                result[prefix + name] = sum(float(step[prefix + name]) for step in token_filter_steps)
+            result[prefix + "masked_fraction"] = result[prefix + "masked_tokens"] / max(result[prefix + "action_tokens"], 1)
+            result[prefix + "k2_kl"] = result["segment_k2_kl"]
+            result[prefix + "kept_k2_kl"] = (
+                sum(float(step[prefix + "kept_k2_kl"]) * float(step[prefix + "kept_tokens"])
+                    for step in token_filter_steps)
+                / max(result[prefix + "kept_tokens"], 1)
+            )
+            result[prefix + "threshold"] = token_filter_steps[0][prefix + "threshold"]
         pack_token_count = sum(
             float(step["global_pack_token_count"])
             for step in global_steps
@@ -3083,6 +3662,14 @@ class FSDPTrainWorker:
             for step in global_steps
         )
         pack_capacity = pack_count * float(self.args.train_token_budget)
+        result["segment_episode_uses_per_update"] = (
+            sum(float(step["global_valid_trajectory_count"]) for step in global_steps)
+            / max(len(global_steps), 1)
+        )
+        result["segment_microbatches_per_rank_mean"] = (
+            pack_count / (self.fsdp_world_size * max(len(global_steps), 1))
+        )
+        result["segment_input_token_uses_per_update"] = pack_token_count / max(len(global_steps), 1)
         result["segment_pack_token_utilization"] = (
             pack_token_count / pack_capacity
             if pack_capacity > 0
@@ -3162,10 +3749,12 @@ class FSDPTrainWorker:
             dist.barrier()
             return result
 
-        token_denominator = max(valid_tokens, 1.0)
+        # Consumed samples/packs above include rejected windows for honest
+        # throughput accounting. Loss/value moments use committed data only.
+        token_denominator = max(sum(float(step["global_valid_token_count"]) for step in committed_steps), 1.0)
         valid_trajectories = sum(
             float(step["global_valid_trajectory_count"])
-            for step in global_steps
+            for step in committed_steps
         )
         trajectory_denominator = max(valid_trajectories, 1.0)
         policy_mean = (
@@ -3363,8 +3952,21 @@ class FSDPTrainWorker:
             for _, param in self.policy_params:
                 full_param = param.full_tensor()
                 del full_param
+        critic_snapshot = None
+        if getattr(self.args, "ppo_gae_mode", "jit") == "rollout":
+            # Same stopped optimizer step as the policy broadcast above.
+            # Keep the small FP32 head out of the policy loader/NCCL payload.
+            state = {}
+            for name, param in self.value_head_params:
+                full_param = param.full_tensor()
+                if self.rank == 0:
+                    state[name] = full_param.detach().float().cpu().tolist()
+                del full_param
+            if self.rank == 0:
+                critic_snapshot = {"state": state, "version": self.optimizer_step}
         torch.cuda.synchronize()
         torch.cuda.empty_cache()
+        return critic_snapshot
 
     def save_checkpoint(self, checkpoint_dir: str, tag: str) -> Dict[str, Any]:
         """
@@ -3432,15 +4034,46 @@ class FSDPTrainWorker:
                 state_dict=state_dict,
                 safe_serialization=True,
             )
+            del state_dict
             self.tokenizer.save_pretrained(output_dir)
+
+        critic_backbone = getattr(self, "critic_backbone", None)
+        if critic_backbone is not None:
+            # Gather after writing the actor so rank zero holds only one
+            # full CPU state dictionary at a time. All ranks participate.
+            critic_state = {}
+            for name, param in critic_backbone.named_parameters():
+                full_param = param.full_tensor().detach()
+                if self.rank == 0:
+                    critic_state[name] = full_param.cpu().float().contiguous()
+                del full_param
+            if self.rank == 0:
+                critic_backbone.save_pretrained(
+                    os.path.join(output_dir, "critic", "backbone"),
+                    state_dict=critic_state,
+                    safe_serialization=True,
+                )
+            del critic_state
+
+        if self.rank == 0:
             trainer_state = {
                 "optimizer_step": self.optimizer_step,
                 "train_micro_step": self.train_micro_step,
+                "train_window_step": getattr(self, "train_window_step", self.optimizer_step),
+                "early_stop_kl": getattr(self.args, "early_stop_kl", 0.0),
+                "token_level_filter": getattr(self.args, "token_level_filter", False),
+                "token_filter_kl_threshold": getattr(self.args, "token_filter_kl_threshold", 0.01),
+                "ppo_kl_loss_token_scope": "all_response_tokens",
                 "fsdp_world_size": self.fsdp_world_size,
                 "train_ep_size": self.args.train_ep_size,
                 "rl_algorithm": self.args.rl_algorithm,
                 "max_steps": self.args.max_steps,
+                "stop_after_steps": getattr(self.args, "stop_after_steps", 0),
                 "sync_every_optimizer_steps": self.args.sync_every_optimizer_steps,
+                "global_batch_size": getattr(self.args, "global_batch_size", None),
+                "grad_accum_steps": self.args.grad_accum_steps,
+                "train_token_budget": self.args.train_token_budget,
+                "train_max_sequences_per_pack": self.args.train_max_sequences_per_pack,
                 "checkpoint_kind": "fp32_model_weights",
                 "policy_storage_dtype": "float32",
                 "policy_compute_dtype": self.compute_dtype_name,
@@ -3470,12 +4103,13 @@ class FSDPTrainWorker:
                         output_dir,
                     ),
                 }
+                if critic_backbone is not None:
+                    trainer_state["critic"]["backbone"] = "critic/backbone"
                 result["critic_saved"] = True
             state_path = os.path.join(output_dir, "trainer_state.json")
             with open(state_path, "w", encoding="utf-8") as file:
                 json.dump(trainer_state, file, ensure_ascii=False, indent=2, sort_keys=True)
                 file.write("\n")
-            del state_dict
             del value_head_state_dict
             result["saved"] = True
             print(f"[checkpoint] Saved checkpoint to {output_dir}")
@@ -3527,6 +4161,8 @@ class OnlineGenerationState:
     output_logprobs: List[float] = field(default_factory=list)
     output_versions: List[int] = field(default_factory=list)
     stop_reason: Literal["length", "stop", "tool_calls", "abort"] | None = None
+    output_values: List[float] = field(default_factory=list)
+    output_value_versions: List[int] = field(default_factory=list)
 
     @property
     def remaining_max_tokens(self) -> int:
@@ -3543,11 +4179,13 @@ class InferenceResult:
     output_logprobs: List[float]
     output_versions: List[int]
     stop_reason: Literal["length", "stop", "tool_calls", "abort"] | None
+    output_values: List[float] | None = None
+    output_value_versions: List[int] | None = None
 
 
 @ray.remote
 class StatsActor:
-    """Aggregates rollout metrics from async rollout workers."""
+    """Aggregate metrics over the latest window of reported episodes."""
 
     def __init__(self, window_size: int, active_timeout_seconds: float):
         self.worker_last_active = {}
@@ -3557,6 +4195,9 @@ class StatsActor:
         self.tw_wins = deque(maxlen=window_size)
         self.tw_steps = deque(maxlen=window_size)
         self.tw_invalid_actions = deque(maxlen=window_size)
+        self.tw_rewards = deque(maxlen=window_size)
+        self.tw_base_action_rewards = deque(maxlen=window_size)
+        self.tw_train_action_rewards = deque(maxlen=window_size)
 
     def add_textworld_episode(
         self,
@@ -3566,12 +4207,22 @@ class StatsActor:
         won: bool,
         steps: int,
         invalid_actions: int,
+        episode_reward: float | None = None,
+        *,
+        base_action_reward_stats: ActionRewardStats | None = None,
+        train_action_reward_stats: ActionRewardStats | None = None,
     ) -> None:
         self.tw_scores.append(float(score))
         self.tw_max_scores.append(float(max_score))
         self.tw_wins.append(bool(won))
         self.tw_steps.append(int(steps))
         self.tw_invalid_actions.append(int(invalid_actions))
+        # Keep missing/unfinished rewards aligned with the episode window.
+        self.tw_rewards.append(
+            float(episode_reward) if episode_reward is not None else None
+        )
+        self.tw_base_action_rewards.append(base_action_reward_stats)
+        self.tw_train_action_rewards.append(train_action_reward_stats)
         self.worker_last_active[int(worker_id)] = time.time()
 
     def get_stats(self) -> Dict[str, float]:
@@ -3582,22 +4233,48 @@ class StatsActor:
         )
         tw_episode_count = len(self.tw_scores)
         tw_total_steps = sum(self.tw_steps)
-        tw_total_max_score = sum(self.tw_max_scores)
-        return {
+        # Match Slime's per-episode normalization, including zero-max exclusion.
+        normalized_scores = []
+        for score, maximum in zip(self.tw_scores, self.tw_max_scores, strict=True):
+            if not math.isfinite(score) or not math.isfinite(maximum) or maximum < 0:
+                raise ValueError("Invalid TextWorld score/max_score")
+            if maximum > 0:
+                normalized_scores.append(score / maximum)
+        episode_rewards = [reward for reward in self.tw_rewards if reward is not None]
+        if any(not math.isfinite(reward) for reward in episode_rewards):
+            raise ValueError("Invalid TextWorld episode reward")
+        stats = {
             "active_workers": active_workers,
             "tw_win_rate": (
                 sum(1 for won in self.tw_wins if won) / tw_episode_count
                 if tw_episode_count else 0.0
             ),
             "tw_normalized_score": (
-                sum(self.tw_scores) / tw_total_max_score
-                if tw_total_max_score > 0 else 0.0
+                sum(normalized_scores) / len(normalized_scores)
+                if normalized_scores else 0.0
             ),
+            "tw_reward_mean": (
+                sum(episode_rewards) / len(episode_rewards)
+                if episode_rewards else 0.0
+            ),
+            "tw_reward_episode_count": len(episode_rewards),
             "tw_invalid_action_rate": (
                 sum(self.tw_invalid_actions) / tw_total_steps
                 if tw_total_steps else 0.0
             ),
         }
+        for reward_kind, window in (
+            ("base", self.tw_base_action_rewards),
+            ("train", self.tw_train_action_rewards),
+        ):
+            summary = summarize_action_rewards(
+                episode for episode in window if episode is not None
+            )
+            stats.update({
+                f"{ACTION_REWARD_METRICS_PREFIX}{reward_kind}/{name}": value
+                for name, value in summary.items()
+            })
+        return stats
 
 
 @ray.remote
@@ -3681,6 +4358,7 @@ class InterruptibleGenerationRunner:
         stop_sequences: List[str] | None = None,
         collect_logprobs: bool = False,
         max_resubmit_retries: int = 200,
+        rollout_critic: "RolloutCriticClient | None" = None,
     ):
         self.engine = engine
         self.temperature = temperature
@@ -3688,11 +4366,13 @@ class InterruptibleGenerationRunner:
         self.stop_sequences = stop_sequences or ["</answer>"]
         self.collect_logprobs = collect_logprobs
         self.max_resubmit_retries = max_resubmit_retries
+        self.rollout_critic = rollout_critic
         self.version = 0
         self.resume_event = asyncio.Event()
         self.resume_event.set()
         self._active_attempts = 0
         self._active_changed = asyncio.Condition()
+        self.research_observer = None
 
     def pause(self) -> None:
         self.resume_event.clear()
@@ -3729,7 +4409,7 @@ class InterruptibleGenerationRunner:
 
             attempt_version = self.version
             sampling_kwargs = {
-                "temperature": self.temperature,
+                "temperature": getattr(state, "sampling_temperature", self.temperature),
                 "top_p": self.top_p,
                 "max_tokens": remaining,
                 "stop": self.stop_sequences,
@@ -3741,42 +4421,43 @@ class InterruptibleGenerationRunner:
                 f"online-sync-{state.index}-v{attempt_version}-"
                 f"try{attempt}-{uuid.uuid4()}"
             )
+            if self.rollout_critic is not None:
+                request_id = f"{VALUE_REQUEST_PREFIX}{request_id}:"
             final_output = None
             request_finished = False
             attempt_prompt_token_ids = state.restart_prompt_token_ids
 
             await self._increment_active_attempts()
+            values_requested = False
             try:
-                # 调用vllm生成接口，拿到输出后更新state，如果生成过程中被weight update打断了，engine.generate()会抛出异常，直接进入finally块结束这个attempt
-                async for request_output in self.engine.generate(
-                    {"prompt_token_ids": attempt_prompt_token_ids},
-                    sampling_params,
-                    request_id=request_id,
-                ):
-                    final_output = request_output
-                    request_finished = bool(
-                        getattr(request_output, "finished", False)
-                    )
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                if self.resume_event.is_set():
+                if self.research_observer is not None:
+                    self.research_observer.attempt_start(state, request_id)
+                try:
+                    async for request_output in self.engine.generate(
+                        {"prompt_token_ids": attempt_prompt_token_ids,
+                         **({"cache_salt": state.research_cache_salt} if hasattr(state, "research_cache_salt") else {})},
+                        sampling_params,
+                        request_id=request_id,
+                    ):
+                        final_output = request_output
+                        if self.research_observer is not None:
+                            self.research_observer.stream(state, request_id, request_output)
+                        request_finished = bool(getattr(request_output, "finished", False))
+                except asyncio.CancelledError:
                     raise
-                final_output = None
-            finally:
-                await self._decrement_active_attempts()
+                except Exception:
+                    if self.resume_event.is_set():
+                        raise
+                    final_output = None
 
-            if final_output is None:
-                state.stop_reason = "abort"
-                continue
+                if final_output is None:
+                    state.stop_reason = "abort"
+                    continue
 
-            attempt_tokens = _tokens_from_output(final_output)[:remaining]
-            stop_reason = _normalize_stop_reason(
-                _finish_reason_from_output(final_output)
-            )
-            if attempt_tokens:
+                attempt_tokens = _tokens_from_output(final_output)[:remaining]
+                stop_reason = _normalize_stop_reason(_finish_reason_from_output(final_output))
                 attempt_logprobs = []
-                if self.collect_logprobs: # 如果需要收集logprobs，就从final_output里提取对应的logprobs
+                if attempt_tokens and self.collect_logprobs:
                     attempt_logprobs = _logprobs_from_output(
                         final_output,
                         attempt_tokens,
@@ -3784,11 +4465,29 @@ class InterruptibleGenerationRunner:
                     if len(attempt_logprobs) != len(attempt_tokens):
                         state.stop_reason = "abort"
                         continue
+                if self.rollout_critic is not None:
+                    values_requested = True
+                    attempt_values, attempt_value_versions = await self.rollout_critic.take(
+                        request_id, len(attempt_tokens),
+                    )
+            finally:
+                try:
+                    if self.rollout_critic is not None and not values_requested:
+                        await self.rollout_critic.take(request_id, 0)
+                finally:
+                    await self._decrement_active_attempts()
+
+            if attempt_tokens:
                 state.output_tokens.extend(attempt_tokens)
                 state.output_logprobs.extend(attempt_logprobs)
                 state.output_versions.extend(
+                    self.research_observer.versions(request_id, attempt_tokens)
+                    if self.research_observer is not None else
                     [attempt_version] * len(attempt_tokens)
                 )
+                if self.rollout_critic is not None:
+                    state.output_values.extend(attempt_values)
+                    state.output_value_versions.extend(attempt_value_versions)
 
             if len(state.output_tokens) >= state.requested_max_tokens:
                 stop_reason = "length"
@@ -3846,14 +4545,31 @@ class VLLMInferenceActor:
             weight_transfer_config=WeightTransferConfig(backend="nccl"),
             load_format="dummy",
         )
+        self.research = None
+        if getattr(args, "research_config", None):
+            from testForAcceRL.live import LiveInference, engine_kwargs as research_engine_kwargs
+            engine_kwargs.update(research_engine_kwargs(args))
+            self.research = LiveInference(args)
+        if getattr(args, "ppo_gae_mode", "jit") == "rollout":
+            engine_kwargs["worker_extension_cls"] = (
+                "accerl_agent.rollout_critic_research.ResearchRolloutCriticWorker"
+                if self.research is not None
+                else "accerl_agent.rollout_critic.RolloutCriticWorkerExtension"
+            )
         self.engine = create_async_engine(**engine_kwargs)
+        self.rollout_critic = None
+        if getattr(args, "ppo_gae_mode", "jit") == "rollout":
+            self.rollout_critic = RolloutCriticClient(self.engine)
         self.runner = InterruptibleGenerationRunner(
             self.engine,
             temperature=args.infer_temperature,
             top_p=args.infer_top_p,
             stop_sequences=["\n"],
             collect_logprobs=True,
+            rollout_critic=self.rollout_critic,
         )
+        if self.research is not None:
+            self.runner.research_observer = self.research
         self.active_generation_tasks = set()
         self.total_tokens = 0
         self.interval_request_count = 0
@@ -3869,9 +4585,12 @@ class VLLMInferenceActor:
         self,
         input_ids: List[int],
         infer_max_tokens: int,
+        context: dict | None = None,
     ) -> InferenceResult:
         if self.stopped:
             raise RuntimeError("VLLMInferenceActor is stopped.")
+        if self.research is not None:
+            await self.research.accept.wait()
         request_index = self.next_request_index
         self.next_request_index += 1
         state = OnlineGenerationState(
@@ -3879,6 +4598,13 @@ class VLLMInferenceActor:
             input_ids=list(input_ids),
             requested_max_tokens=int(infer_max_tokens),
         )
+        if self.research is not None:
+            if (context or {}).get("evaluation"):
+                state.sampling_temperature = 0.0
+                # Separate evaluation cache namespace: retained training KV
+                # from B must not contaminate a fresh-current-policy score.
+                state.research_cache_salt = f"independent-evaluation-v{self.runner.version}"
+            self.research.begin(state, context)
         return await self._run_generation(state)
 
     async def _run_generation(
@@ -3901,7 +4627,13 @@ class VLLMInferenceActor:
             output_logprobs=list(completed_state.output_logprobs),
             output_versions=list(completed_state.output_versions),
             stop_reason=completed_state.stop_reason,
+            output_values=completed_state.output_values if self.rollout_critic is not None else None,
+            output_value_versions=(
+                completed_state.output_value_versions if self.rollout_critic is not None else None
+            ),
         )
+        if self.research is not None:
+            self.research.complete(completed_state)
         if len(result.output_logprobs) != len(result.output_tokens):
             raise RuntimeError(
                 "Inference output token/logprob lengths differ: "
@@ -3940,6 +4672,9 @@ class VLLMInferenceActor:
         }
 
     async def pause_and_wait_idle(self) -> None:
+        if self.research is not None and self.research.initialized:
+            await self.research.pause(self)
+            return
         self.runner.pause()
         await self.engine.pause_generation(mode="abort", clear_cache=True)
         await self.runner.wait_for_idle()
@@ -3947,9 +4682,19 @@ class VLLMInferenceActor:
     async def resume_generation(self, increment_version: bool = False):
         if increment_version:
             self.runner.version += 1
+        if self.research is not None:
+            if not self.research.initialized:
+                await self.engine.collective_rpc("research_initialize")
+                self.research.initialized = True
+            await self.research.resume(self)
         await self.engine.resume_generation()
         self.runner.resume()
         return self.runner.version
+
+    async def update_rollout_critic(self, snapshot):
+        if self.rollout_critic is None:
+            raise RuntimeError("Unexpected critic snapshot in JIT GAE mode.")
+        await self.rollout_critic.load(snapshot["state"], snapshot["version"])
 
     async def init_weight_transfer_engine(
         self,
@@ -4011,6 +4756,8 @@ class VLLMInferenceActor:
                 task.cancel()
         if self.active_generation_tasks:
             await asyncio.gather(*self.active_generation_tasks, return_exceptions=True)
+        if self.research is not None and self.research.initialized:
+            await self.engine.collective_rpc("research_snapshot")
         await shutdown_vllm_engine(self.engine)
         return self.get_stats()
 
@@ -4020,6 +4767,9 @@ class TextWorldStepRecord:
     training_result: InferenceResult
     prompt_ids: List[int]
     reward: float
+    potential_before: float | None = None
+    potential_after: float | None = None
+    executed_in_env: bool = False
 
 
 @dataclass
@@ -4036,6 +4786,8 @@ class TextWorldTrajectoryState:
     won: bool = False
     lost: bool = False
     termination_reason: TerminationReason | None = None
+    telemetry_id: str = ""
+    potential: TextWorldPotential | None = None
 
 
 @dataclass
@@ -4048,6 +4800,13 @@ class TextWorldPendingRequest:
 
 
 def load_textworld_game_files(args: argparse.Namespace) -> List[str]:
+    manifest_path = getattr(args, "tw_game_manifest", None)
+    if manifest_path:
+        from framework_benchmark.prepare import verify_manifest
+        with open(manifest_path) as stream:
+            manifest = json.load(stream)
+        verify_manifest(manifest)
+        return [row["path"] for row in manifest["splits"]["train"]]
     pattern = os.path.join(args.tw_game_dir, args.tw_game_pattern)
     game_files = sorted(glob.glob(pattern))
     game_files = [path for path in game_files if os.path.isfile(path)]
@@ -4063,7 +4822,7 @@ def load_textworld_game_files(args: argparse.Namespace) -> List[str]:
     return game_files
 
 
-def make_textworld_request_infos() -> textworld.EnvInfos:
+def make_textworld_request_infos(*, pbrs_reward: bool = False) -> textworld.EnvInfos:
     return textworld.EnvInfos(
         objective=True,
         inventory=True,
@@ -4072,6 +4831,8 @@ def make_textworld_request_infos() -> textworld.EnvInfos:
         max_score=True,
         won=True,
         lost=True,
+        facts=pbrs_reward,
+        extras=["ingredients"] if pbrs_reward else [],
     )
 
 
@@ -4227,6 +4988,17 @@ def _textworld_max_score(infos: Dict) -> float:
         return 0.0
 
 
+@ray.remote(num_cpus=0)
+class TextWorldGameSchedulerActor:
+    """Serialize PPO game allocation across all asynchronous rollout workers."""
+
+    def __init__(self, game_files: List[str], seed: int):
+        self.queue = ShuffledGameQueue(game_files, seed)
+
+    def get_batch(self, batch_size: int) -> List[str]:
+        return self.queue.get_batch(batch_size)
+
+
 class TextWorldRolloutWorkerActor:
     """CPU Ray actor that collects TextWorld episodes and optional RL samples."""
 
@@ -4237,16 +5009,24 @@ class TextWorldRolloutWorkerActor:
         worker_id: int,
         replay_buffer,
         stats_actor,
+        game_scheduler=None,
     ):
         self.args = args
         self.infer_actor = infer_actor
         self.worker_id = int(worker_id)
         self.replay_buffer = replay_buffer
         self.stats_actor = stats_actor
+        self.game_scheduler = game_scheduler
+        self.research = None
+        if getattr(args, "research_config", None):
+            from testForAcceRL.live import recorder_for
+            self.research = recorder_for(args, "evaluation" if worker_id < 0 else "rollout", worker_id)
         wait_for_selected_ray_actor_debugger("rollout", self.worker_id)
         self.tokenizer = build_tokenizer(args, log=False)
         self.game_files = load_textworld_game_files(args)
-        request_infos = make_textworld_request_infos()
+        request_infos = make_textworld_request_infos(
+            pbrs_reward=getattr(args, "pbrs_reward", False) and self.worker_id >= 0,
+        )
         self.game_env_ids = {
             game_file: textworld.gym.register_game(
                 game_file,
@@ -4336,6 +5116,8 @@ class TextWorldRolloutWorkerActor:
         result: InferenceResult,
     ) -> None:
         state = pending.state
+        potential_before = state.potential.value if state.potential is not None else None
+        potential_after = potential_before
         admissible_commands = state.infos.get("admissible_commands", []) or []
         raw_text = self.tokenizer.decode(
             result.output_tokens,
@@ -4352,8 +5134,14 @@ class TextWorldRolloutWorkerActor:
             selected_action = parsed_action.action
             obs, step_score, done, infos = state.env.step(selected_action)
             state.environment_steps += 1
+            if os.environ.get("TW_EVENT_DIR"):
+                from framework_benchmark.events import emit
+                emit({"kind": "env_step", "episode_id": state.telemetry_id,
+                      "attempt": len(state.step_records), "evaluation": self.worker_id < 0})
             state.obs = obs
             state.infos = dict(infos)
+            if state.potential is not None:
+                potential_after = state.potential.update(state.infos)
             state.latest_score = _textworld_score(step_score, infos)
             state.done = bool(done)
             state.won = bool(infos.get("won", False))
@@ -4402,6 +5190,9 @@ class TextWorldRolloutWorkerActor:
                 training_result=result,
                 prompt_ids=list(pending.input_ids),
                 reward=reward,
+                potential_before=potential_before,
+                potential_after=potential_after,
+                executed_in_env=parsed_action.action is not None,
             )
         )
 
@@ -4439,6 +5230,10 @@ class TextWorldRolloutWorkerActor:
                 self.infer_actor.request_generation.remote(
                     list(input_ids),
                     infer_max_tokens,
+                    **({"context": {"episode_id": state.telemetry_id,
+                                     "environment_step": len(state.step_records),
+                                     "evaluation": self.worker_id < 0}}
+                       if self.research is not None else {}),
                 )
             )
             # 当前 TextWorld step 中“已经提交推理、但结果尚未返回”的请求上下文列表。
@@ -4481,6 +5276,34 @@ class TextWorldRolloutWorkerActor:
         algorithm = self.args.rl_algorithm if algorithm is None else algorithm
         if algorithm not in {"ppo", "grpo"}:
             raise ValueError(f"Unsupported rl_algorithm: {algorithm}")
+        rollout_gae = algorithm == "ppo" and getattr(self.args, "ppo_gae_mode", "jit") == "rollout"
+        ppo_boundary_is_terminal = False
+        terminal_record = None
+        pbrs_enabled = algorithm == "ppo" and getattr(self.args, "pbrs_reward", False)
+        pbrs_scale = getattr(self.args, "pbrs_reward_scale", 1.0)
+        if algorithm == "ppo":
+            if state.termination_reason is None:
+                return None
+            ppo_boundary_is_terminal = textworld_ppo_boundary_is_terminal(
+                state.termination_reason
+            )
+            if rollout_gae and not ppo_boundary_is_terminal:
+                print(
+                    f"[tw-rollout] worker={self.worker_id} skipped rollout GAE replay sample: "
+                    f"{state.termination_reason} requires a bootstrap value for the final observation."
+                )
+                return None
+            if pbrs_enabled and ppo_boundary_is_terminal:
+                # The final training transition may be followed by skipped outputs.
+                terminal_record = next(
+                    (
+                        record
+                        for record in reversed(state.step_records)
+                        if record.training_result.output_tokens
+                        and record.training_result.stop_reason != "abort"
+                    ),
+                    None,
+                )
         input_ids: List[int] = []
         # Both algorithms retain only response metadata. Prompt, observation,
         # and aborted-generation tokens stay in input_ids without padded
@@ -4488,7 +5311,9 @@ class TextWorldRolloutWorkerActor:
         response_spans: List[Tuple[int, int]] = []
         response_logprobs: List[float] = []
         response_rewards: List[float] = []
+        response_values: List[float] = []
         behavior_version = -1
+        value_version = -1
 
         for record in state.step_records:
             prompt_ids = list(record.prompt_ids)
@@ -4523,28 +5348,51 @@ class TextWorldRolloutWorkerActor:
                 behavior_version,
                 max(result.output_versions),
             )
+            if rollout_gae:
+                values = result.output_values
+                versions = result.output_value_versions
+                if (
+                    values is None
+                    or versions is None
+                    or len(values) != len(output_tokens)
+                    or len(versions) != len(output_tokens)
+                ):
+                    raise RuntimeError(
+                        "Rollout GAE requires one value and critic version per response token."
+                    )
+                if any(type(version) is not int or version < 0 for version in versions):
+                    raise RuntimeError("Rollout GAE critic versions must be non-negative integers.")
+                response_values.extend(values)
+                value_version = max(value_version, max(versions))
             if algorithm == "ppo":
+                reward = float(record.reward)
+                if (
+                    pbrs_enabled
+                    and record.potential_before is not None
+                    and record.potential_after is not None
+                ):
+                    potential_after = (
+                        0.0 if record is terminal_record else record.potential_after
+                    )
+                    reward += pbrs_scale * token_pbrs_reward(
+                        record.potential_before,
+                        potential_after,
+                        gamma_env=self.args.gae_gamma,
+                        num_tokens=len(output_tokens),
+                    )
                 response_token_rewards = [0.0] * len(output_tokens)
-                response_token_rewards[-1] = float(record.reward)
+                response_token_rewards[-1] = reward
                 response_rewards.extend(response_token_rewards)
 
         final_delta: List[int] = []
-        ppo_boundary_is_terminal = False
-        if algorithm == "ppo":
-            if state.termination_reason is None:
+        if algorithm == "ppo" and not ppo_boundary_is_terminal:
+            final_transcript_ids = list(state.transcript_ids)
+            if len(input_ids) > len(final_transcript_ids):
                 return None
-            ppo_boundary_is_terminal = textworld_ppo_boundary_is_terminal(
-                state.termination_reason
-            )
-            if not ppo_boundary_is_terminal:
-                final_transcript_ids = list(state.transcript_ids)
-                if len(input_ids) > len(final_transcript_ids):
-                    return None
-                if final_transcript_ids[: len(input_ids)] != input_ids:
-                    return None
-                final_delta = final_transcript_ids[len(input_ids):]
-                if final_delta:
-                    input_ids.extend(final_delta)
+            if final_transcript_ids[: len(input_ids)] != input_ids:
+                return None
+            final_delta = final_transcript_ids[len(input_ids):]
+            input_ids.extend(final_delta)
         if not input_ids:
             return None
         if len(input_ids) > self.args.tw_history_token_window:
@@ -4556,7 +5404,7 @@ class TextWorldRolloutWorkerActor:
             if not ppo_boundary_is_terminal and not final_delta:
                 return None
             try:
-                return RawPPOSample(
+                sample = RawPPOSample(
                     input_ids=input_ids,
                     response_spans=response_spans,
                     response_logprobs=response_logprobs,
@@ -4570,6 +5418,16 @@ class TextWorldRolloutWorkerActor:
                 )
             except ValueError:
                 return None
+            if rollout_gae:
+                sample = freeze_rollout_ppo_response_targets(
+                    sample,
+                    response_values,
+                    value_version=value_version,
+                    gamma=self.args.gae_gamma,
+                    gae_lambda=self.args.gae_lambda,
+                    action_discount=pbrs_enabled,
+                )
+            return sample
         else:
             if sample_advantage is None:
                 raise ValueError("GRPO samples require a sample advantage.")
@@ -4585,6 +5443,23 @@ class TextWorldRolloutWorkerActor:
                 )
             except ValueError:
                 return None
+
+    @staticmethod
+    def _ppo_environment_action_reward_stats(
+        state: TextWorldTrajectoryState, sample: RawPPOSample,
+    ) -> ActionRewardStats:
+        retained_records = (
+            record for record in state.step_records
+            if record.training_result.output_tokens
+            and record.training_result.stop_reason != "abort"
+        )
+        rewards = []
+        response_offset = 0
+        for record, (start, end) in zip(retained_records, sample.response_spans, strict=True):
+            response_offset += end - start
+            if record.executed_in_env:
+                rewards.append(sample.response_rewards[response_offset - 1])
+        return ActionRewardStats.from_rewards(rewards)
 
     def _compute_grpo_group_advantages(
         self,
@@ -4628,34 +5503,34 @@ class TextWorldRolloutWorkerActor:
             for sample, advantage in zip(valid_samples, advantages)
         ]
 
-    async def _run_textworld_batch(self, game_file: str) -> None:
+    async def _run_textworld_batch(self, game_files: List[str]) -> None:
         algorithm = self.args.rl_algorithm
-        if algorithm == "ppo":
-            batch_size = int(self.args.rollout_batch_size)
-        elif algorithm == "grpo":
-            batch_size = int(self.args.grpo_group_size)
-        else:
+        if algorithm not in {"ppo", "grpo"}:
             raise ValueError(f"Unsupported rl_algorithm: {algorithm}")
+        if not game_files:
+            raise ValueError("A TextWorld rollout batch requires at least one game")
 
-        env_id = self.game_env_ids[game_file]
         states: List[TextWorldTrajectoryState] = []
 
         try:
-            for _ in range(batch_size):
+            for game_file in game_files:
+                env_id = self.game_env_ids[game_file]
                 env = textworld.gym.make(env_id)
                 obs, infos = env.reset()
                 transcript_ids = self._initial_transcript_ids(obs, infos)
-                states.append(
-                    TextWorldTrajectoryState(
-                        env=env,
-                        obs=obs,
-                        infos=dict(infos),
-                        latest_score=_textworld_score(0, infos),
-                        transcript_ids=transcript_ids,
-                        won=bool(infos.get("won", False)),
-                        lost=bool(infos.get("lost", False)),
-                    )
+                state = TextWorldTrajectoryState(
+                    env=env,
+                    obs=obs,
+                    infos=dict(infos),
+                    latest_score=_textworld_score(0, infos),
+                    transcript_ids=transcript_ids,
+                    won=bool(infos.get("won", False)),
+                    lost=bool(infos.get("lost", False)),
+                    telemetry_id=(str(uuid.uuid4()) if self.research is not None or os.environ.get("TW_EVENT_DIR") else ""),
                 )
+                states.append(state)
+                if getattr(self.args, "pbrs_reward", False):
+                    state.potential = TextWorldPotential.from_infos(state.infos)
 
             for _ in range(self.args.tw_max_episode_steps):
                 active_count = await self._run_textworld_step_batch(
@@ -4676,35 +5551,55 @@ class TextWorldRolloutWorkerActor:
                     state.done = True
                     state.termination_reason = "step_limit"
 
+            train_action_reward_stats: dict[int, ActionRewardStats] = {}
             if algorithm == "ppo":
                 samples = []
-                for state in states:
+                for episode_index, state in enumerate(states):
                     sample = self._build_textworld_episode_rl_sample(
                         state=state,
                         algorithm="ppo",
                     )
+                    if os.environ.get("TW_EVENT_DIR"):
+                        from framework_benchmark.events import accerl_episode
+                        accerl_episode(state, sample)
+                    if self.research is not None:
+                        from testForAcceRL.live import attach_sample
+                        sample = attach_sample(self.research, state, sample)
                     if sample is not None:
                         samples.append(sample)
+                        train_action_reward_stats[episode_index] = (
+                            self._ppo_environment_action_reward_stats(state, sample)
+                        )
             else:
                 samples = self._build_valid_grpo_group_samples(states)
 
             if samples:
                 self.replay_buffer.add_samples.remote(samples)
 
-            max_score = _textworld_max_score(states[0].infos) if states else 0.0
-            for state in states:
+            for episode_index, state in enumerate(states):
                 self.interval_episode_count += 1
                 self.interval_history_limit_count += (
                     state.termination_reason == "history_limit"
                 )
                 self.interval_environment_steps_sum += state.environment_steps
+                base_action_reward_stats = None
+                if state.termination_reason is not None:
+                    base_action_reward_stats = ActionRewardStats.from_rewards(
+                        record.reward for record in state.step_records if record.executed_in_env
+                    )
                 self.stats_actor.add_textworld_episode.remote(
                     self.worker_id,
                     state.latest_score,
-                    max_score,
+                    _textworld_max_score(state.infos),
                     bool(state.won),
                     len(state.step_records),
                     state.invalid_actions,
+                    episode_reward=(
+                        sum(record.reward for record in state.step_records)
+                        if state.termination_reason is not None else None
+                    ),
+                    base_action_reward_stats=base_action_reward_stats,
+                    train_action_reward_stats=train_action_reward_stats.get(episode_index),
                 )
 
         finally:
@@ -4712,19 +5607,61 @@ class TextWorldRolloutWorkerActor:
                 state.env.close()
 
     async def run(self) -> Dict[str, int]:
+        if self.args.rl_algorithm == "ppo" and self.game_scheduler is None:
+            raise RuntimeError("PPO rollout workers require the shared game scheduler")
         episode_index = 0
+        episode_count = 0
         while not self.stopped:
-            game_file = self.game_files[
-                (self.worker_id + episode_index) % len(self.game_files)
-            ]
-            await self._run_textworld_batch(game_file)
+            if self.args.rl_algorithm == "ppo":
+                game_files = await self.game_scheduler.get_batch.remote(
+                    self.args.rollout_batch_size
+                )
+            else:
+                # GRPO compares repeated trajectories of the same game.
+                game_file = self.game_files[
+                    (self.worker_id + episode_index) % len(self.game_files)
+                ]
+                game_files = [game_file] * self.args.grpo_group_size
+            if self.stopped:
+                break
+            await self._run_textworld_batch(game_files)
             episode_index += 1
+            episode_count += len(game_files)
 
         print(
             f"[tw-rollout] worker={self.worker_id} stopped; "
-            f"episodes={episode_index}"
+            f"batches={episode_index} episodes={episode_count}"
         )
-        return {"episodes": episode_index}
+        return {"batches": episode_index, "episodes": episode_count}
+
+    async def evaluate_fixed_games(self, optimizer_step: int) -> Dict:
+        results = []
+        for game_file in self.game_files:
+            env = textworld.gym.make(self.game_env_ids[game_file])
+            try:
+                if hasattr(env, "seed"):
+                    env.seed(self.args.seed)
+                obs, infos = env.reset()
+                state = TextWorldTrajectoryState(env=env, obs=obs, infos=dict(infos),
+                    latest_score=_textworld_score(0, infos), transcript_ids=self._initial_transcript_ids(obs, infos),
+                    telemetry_id="eval-" + str(uuid.uuid4()))
+                for _ in range(self.args.tw_max_episode_steps):
+                    if not await self._run_textworld_step_batch([state]):
+                        break
+                results.append({"game": game_file, "won": bool(state.won),
+                                "score": state.latest_score, "max_score": _textworld_max_score(state.infos),
+                                "steps": len(state.step_records), "invalid_actions": state.invalid_actions})
+            finally:
+                env.close()
+        denominator = sum(row["max_score"] for row in results)
+        metrics = {"optimizer_step": optimizer_step, "independent_eval": True, "temperature": 0.0,
+                   "win_rate": sum(row["won"] for row in results) / len(results),
+                   "normalized_score": sum(row["score"] for row in results) / denominator if denominator > 0 else 0.0,
+                   "normalized_score_macro": sum(row["score"] / row["max_score"] if row["max_score"] > 0 else 0.0 for row in results) / len(results),
+                   "score_aggregation": "sum(score)/sum(max_score) for independent evaluation; macro also reported",
+                   "games": results}
+        self.research.emit("evaluation", **metrics)
+        return metrics
 
 
 def summarize_weight_payload(dtype_names: List[str], shapes: List[List[int]]) -> float:
@@ -4794,6 +5731,13 @@ async def sync_weights_to_vllm(
             num_returns=1,
         )
         ray.get(ready_handles[0])
+    critic_snapshot = ray.get(broadcast_handles[0])
+    if critic_snapshot is not None:
+        ray.get(infer_actor.update_rollout_critic.remote(critic_snapshot))
+        print(
+            "[sync] rollout critic snapshot synchronized: "
+            f"optimizer_step={critic_snapshot['version']} (FP32 Value Head)"
+        )
     ray.get(infer_actor.finish_weight_update.remote())
     elapsed = time.perf_counter() - t0
     print(
@@ -4912,6 +5856,13 @@ async def run_textworld_train(args: argparse.Namespace):
         f"train_token_budget={args.train_token_budget} "
         f"train_ep_size={args.train_ep_size} "
         f"train_pack_candidate_pool_size={args.train_pack_candidate_pool_size} "
+        f"global_batch_size={args.global_batch_size} "
+        f"grad_accum_steps={args.grad_accum_steps} "
+        f"early_stop_kl={args.early_stop_kl} "
+        f"token_level_filter={args.token_level_filter} "
+        f"token_filter_kl_threshold={getattr(args, 'token_filter_kl_threshold', 0.01)} "
+        "ppo_kl_loss_token_scope=all_response_tokens "
+        f"train_max_sequences_per_pack={args.train_max_sequences_per_pack} "
         "logprob_forward=response_only_lm_head "
         "ppo_forward_mode="
         f"{'selected_positions' if args.rl_algorithm == 'ppo' else 'inactive'} "
@@ -4925,7 +5876,11 @@ async def run_textworld_train(args: argparse.Namespace):
         f"rl_algorithm={args.rl_algorithm} "
         f"grpo_group_size={args.grpo_group_size} "
         f"gae_gamma={args.gae_gamma} "
+        f"gae_discount_unit={'action' if args.pbrs_reward else 'token'} "
         f"gae_lambda={args.gae_lambda} "
+        f"ppo_gae_mode={args.ppo_gae_mode} "
+        f"pbrs_reward={args.pbrs_reward} "
+        f"pbrs_reward_scale={args.pbrs_reward_scale} "
         f"value_loss_coef={args.value_loss_coef} "
         "ppo_advantage_normalization="
         f"{args.ppo_advantage_normalization} "
@@ -4942,6 +5897,9 @@ async def run_textworld_train(args: argparse.Namespace):
     infer_actor = None
     rollout_workers = []
     rollout_refs = []
+    game_scheduler = None
+    research_eval_worker = None
+    research_config = None
     try:
         # Use local/shared model weights directly.
         print(f"[init] Loading local model from {args.model_path}")
@@ -5054,8 +6012,29 @@ async def run_textworld_train(args: argparse.Namespace):
             transfer_world_size=transfer_world_size,
             packed=True,
         )
-        ray.get(infer_actor.resume_generation.remote(increment_version=False))
+        published_version = ray.get(infer_actor.resume_generation.remote(increment_version=False))
         print("[sync] Initial full sync complete; generation can start.")
+
+        if getattr(args, "research_config", None):
+            from testForAcceRL.telemetry import load_config
+            research_config = load_config(args.research_config)
+            eval_args = argparse.Namespace(**vars(args))
+            # A training manifest must never override the independent evaluation directory.
+            eval_args.tw_game_manifest = None
+            eval_args.tw_game_dir = research_config["eval_game_dir"]
+            eval_args.tw_game_limit = research_config.get("eval_games", 4)
+            research_eval_worker = remote_rollout_worker.remote(eval_args, infer_actor, -1, None, None)
+            ray.get(research_eval_worker.evaluate_fixed_games.remote(0))
+
+        if args.rl_algorithm == "ppo":
+            game_files = load_textworld_game_files(args)
+            game_scheduler = TextWorldGameSchedulerActor.remote(game_files, args.seed)
+            print(
+                "[rollout] PPO game sampling: global_shuffled_epochs; "
+                f"games_per_epoch={len(game_files)} "
+                f"distinct_games_per_worker_batch<={args.rollout_batch_size}; "
+                "each game is dispatched once per epoch, without a completion barrier."
+            )
 
         rollout_workers = [
             remote_rollout_worker.remote(
@@ -5064,6 +6043,7 @@ async def run_textworld_train(args: argparse.Namespace):
                 worker_id,
                 replay_buffers[worker_id % args.fsdp_world_size],
                 stats_actor,
+                game_scheduler,
             )
             for worker_id in range(args.num_rollout_workers)
         ]
@@ -5078,6 +6058,7 @@ async def run_textworld_train(args: argparse.Namespace):
             f"grpo_group_size={args.grpo_group_size} "
             f"gae_gamma={args.gae_gamma} "
             f"gae_lambda={args.gae_lambda} "
+            f"ppo_gae_mode={args.ppo_gae_mode} "
             f"value_loss_coef={args.value_loss_coef} "
             "ppo_advantage_normalization="
             f"{args.ppo_advantage_normalization} "
@@ -5096,6 +6077,9 @@ async def run_textworld_train(args: argparse.Namespace):
         last_checkpoint_step = None
         training_reached_max = False
         while not training_reached_max:
+            if args.max_sync_rounds is not None and sync_rounds >= args.max_sync_rounds:
+                print("[sync] max_sync_rounds reached; stopping before another training segment.")
+                break
             check_rollout_workers()
             print(
                 "[train] Launching trainer segment: "
@@ -5111,7 +6095,8 @@ async def run_textworld_train(args: argparse.Namespace):
             train_segment_start_time = time.perf_counter()
             train_handles = [
                 worker.train_until_next_sync.remote(
-                    args.sync_every_optimizer_steps
+                    args.sync_every_optimizer_steps,
+                    trainer_version=published_version,
                 )
                 for worker in fsdp_workers
             ]
@@ -5130,9 +6115,27 @@ async def run_textworld_train(args: argparse.Namespace):
             ])
             check_rollout_workers()
             rank0_summary = next(item for item in summaries if item["rank"] == 0)
-            training_reached_max = bool(rank0_summary["reached_max_steps"])
+            training_reached_max = bool(
+                rank0_summary["reached_max_steps"]
+                or rank0_summary["reached_stop_after_steps"]
+            )
             latest_optimizer_step = int(rank0_summary["optimizer_step"])
-            if rank0_summary["optimizer_steps_run"] <= 0:
+            if rank0_summary["reached_stop_after_steps"]:
+                print(
+                    "[train] --stop-after-steps reached: "
+                    f"optimizer_step={latest_optimizer_step}; "
+                    f"learning-rate schedule max_steps={args.max_steps}."
+                )
+            if research_config is not None:
+                elapsed = (time.monotonic_ns() - research_config["start_ns"]) / 1e9
+                wall_limit = research_config.get("max_wall_seconds")
+                gpu_limit = research_config.get("max_gpu_hours")
+                if ((wall_limit is not None and elapsed >= wall_limit) or
+                    (gpu_limit is not None and elapsed * len(research_config["gpus"]) / 3600 >= gpu_limit)):
+                    # Stop at a collective optimizer boundary, then publish and
+                    # independently evaluate the final policy before cleanup.
+                    training_reached_max = True
+            if rank0_summary["optimizer_steps_run"] <= 0 and rank0_summary["train_windows_run"] <= 0:
                 print("[train] No optimizer steps left; stopping sync loop.")
                 break
 
@@ -5183,6 +6186,9 @@ async def run_textworld_train(args: argparse.Namespace):
                 rank0_summary["segment_kl_trajectory_mean"]
             )
             clip_fraction = float(rank0_summary["segment_clip_frac"])
+            if research_config is not None:
+                from testForAcceRL.telemetry import Recorder
+                Recorder(research_config, "driver").publish_control(trainer_behavior_kl_proxy=kl_token_mean)
             version_lag_mean = float(
                 rank0_summary["segment_version_lag_mean"]
             )
@@ -5193,7 +6199,19 @@ async def run_textworld_train(args: argparse.Namespace):
                 segment_valid_tokens
                 / max(train_segment_elapsed, 1e-9)
             )
-            tb_step = rank0_summary["optimizer_step"]
+            tb_step = rank0_summary["train_window_step"]
+            writer.add_scalar("Train/OptimizerStep", rank0_summary["optimizer_step"], tb_step)
+            writer.add_scalar("Train/SkippedWindows", rank0_summary["skipped_windows"], tb_step)
+            if args.rl_algorithm == "ppo":
+                writer.add_scalar("Train/K2KL", rank0_summary["segment_k2_kl"], tb_step)
+                writer.add_scalar("Train/K3KL", rank0_summary["segment_k3_kl"], tb_step)
+            if args.early_stop_kl > 0 and not args.token_level_filter:
+                writer.add_scalar("Train/K2KLMaxMicrobatch", rank0_summary["segment_k2_kl_max_microbatch"], tb_step)
+                writer.add_scalar("Train/EarlyStopFraction", rank0_summary["segment_early_stop_fraction"], tb_step)
+            if args.token_level_filter:
+                for name, value in rank0_summary.items():
+                    if name.startswith("token_filter/"):
+                        writer.add_scalar("Train/" + name, value, tb_step)
             writer.add_scalar(
                 "TextWorld/NormalizedScore",
                 rollout_stats["tw_normalized_score"],
@@ -5205,16 +6223,30 @@ async def run_textworld_train(args: argparse.Namespace):
                 tb_step,
             )
             writer.add_scalar(
+                "TextWorld/Reward",
+                rollout_stats["tw_reward_mean"],
+                tb_step,
+            )
+            writer.add_scalar(
+                "TextWorld/RewardEpisodes",
+                rollout_stats["tw_reward_episode_count"],
+                tb_step,
+            )
+            writer.add_scalar(
                 "TextWorld/InvalidActionRate",
                 rollout_stats["tw_invalid_action_rate"],
                 tb_step,
             )
+            for tag, value in rollout_stats.items():
+                if tag.startswith(ACTION_REWARD_METRICS_PREFIX):
+                    writer.add_scalar(tag, value, tb_step)
             writer.add_scalar("Replay/FillRatio", replay_fill_ratio, tb_step)
-            writer.add_scalar(
-                "Replay/TrainSampleTrainerVersionLagMean",
-                version_lag_mean,
-                tb_step,
-            )
+            if rank0_summary["optimizer_steps_run"] > 0:
+                writer.add_scalar(
+                    "Replay/TrainSampleTrainerVersionLagMean",
+                    version_lag_mean,
+                    tb_step,
+                )
             writer.add_scalar(
                 "Rollout/ActiveWorkers",
                 rollout_stats["active_workers"],
@@ -5239,6 +6271,21 @@ async def run_textworld_train(args: argparse.Namespace):
             writer.add_scalar(
                 "Train/PackTokenUtilization",
                 rank0_summary["segment_pack_token_utilization"],
+                tb_step,
+            )
+            writer.add_scalar(
+                "Train/EpisodeUsesPerUpdate",
+                rank0_summary["segment_episode_uses_per_update"],
+                tb_step,
+            )
+            writer.add_scalar(
+                "Train/MicrobatchesPerRank",
+                rank0_summary["segment_microbatches_per_rank_mean"],
+                tb_step,
+            )
+            writer.add_scalar(
+                "Train/InputTokenUsesPerUpdate",
+                rank0_summary["segment_input_token_uses_per_update"],
                 tb_step,
             )
             if args.train_ep_size > 1:
@@ -5325,9 +6372,18 @@ async def run_textworld_train(args: argparse.Namespace):
                 + f"clip={clip_fraction:.4f} "
                 f"train_tokens_per_sec={train_tokens_per_sec:.2f} "
                 f"infer_tokens_per_sec={infer_tokens_per_sec:.2f} "
-                f"score={rollout_stats['tw_normalized_score']:.4f}"
+                f"score={rollout_stats['tw_normalized_score']:.4f} "
+                f"reward={rollout_stats['tw_reward_mean']:.6f}"
             )
             writer.flush()
+
+            if rank0_summary["optimizer_steps_run"] <= 0:
+                print("[train] All attempted windows discarded; weights/EMA unchanged, no publication.")
+                if training_reached_max:
+                    if research_eval_worker is not None:
+                        ray.get(research_eval_worker.evaluate_fixed_games.remote(latest_optimizer_step))
+                    break
+                continue
 
             if (
                 args.save_checkpoint
@@ -5340,16 +6396,6 @@ async def run_textworld_train(args: argparse.Namespace):
                 )
                 last_checkpoint_step = latest_optimizer_step
                 print(f"[checkpoint] Periodic checkpoint ready: {checkpoint_path}")
-
-            if (
-                args.max_sync_rounds is not None
-                and sync_rounds >= args.max_sync_rounds
-            ):
-                print(
-                    "[sync] max_sync_rounds reached; letting inference finish "
-                    "without more policy updates."
-                )
-                break
 
             sync_rounds += 1
             print(
@@ -5366,12 +6412,16 @@ async def run_textworld_train(args: argparse.Namespace):
             )
             writer.add_scalar("Sync/ElapsedSeconds", sync_elapsed_seconds, tb_step)
             writer.flush()
-            next_version = ray.get(
+            published_version = ray.get(
                 infer_actor.resume_generation.remote(increment_version=True)
             )
+            if research_eval_worker is not None and (
+                latest_optimizer_step % research_config.get("eval_every_steps", 5) == 0 or training_reached_max
+            ):
+                ray.get(research_eval_worker.evaluate_fixed_games.remote(latest_optimizer_step))
             print(
                 f"[sync] Round {sync_rounds}: resumed generation with "
-                f"weight version {next_version}."
+                f"weight version {published_version}."
             )
 
         print(
@@ -5421,11 +6471,20 @@ async def run_textworld_train(args: argparse.Namespace):
                 ray.get(infer_actor.shutdown.remote())
             except Exception as exc:
                 print(f"[cleanup] Ignoring InferActor shutdown error: {exc!r}")
+        if research_eval_worker is not None:
+            ray.kill(research_eval_worker, no_restart=True)
+        if game_scheduler is not None:
+            ray.kill(game_scheduler, no_restart=True)
         if fsdp_workers:
-            try:
-                ray.get([worker.close.remote() for worker in fsdp_workers])
-            except Exception as exc:
-                print(f"[cleanup] Ignoring FSDP worker close error: {exc!r}")
+            if sys.exc_info()[0] is not None:
+                # A peer can still be blocked in a collective after a rank OOM.
+                for worker in fsdp_workers:
+                    ray.kill(worker, no_restart=True)
+            else:
+                try:
+                    ray.get([worker.close.remote() for worker in fsdp_workers])
+                except Exception as exc:
+                    print(f"[cleanup] Ignoring FSDP worker close error: {exc!r}")
         writer.close()
         ray.shutdown()
 
@@ -5437,6 +6496,8 @@ def parse_args() -> argparse.Namespace:
             "NCCL weight-sync demo."
         )
     )
+    parser.add_argument("--research-config", default=None, help="Opt-in real experiment telemetry and ABC sync policy JSON.")
+    parser.add_argument("--tw-game-manifest", default=None, help="Frozen benchmark game manifest; overrides training game selection, independently of --seed.")
     parser.add_argument(
         "--model-path",
         required=True,
@@ -5493,7 +6554,7 @@ def parse_args() -> argparse.Namespace:
         "--gae-gamma",
         type=float,
         default=1.0,
-        help="PPO discount factor applied once per valid response token.",
+        help="PPO discount per valid response token, or per action with --pbrs-reward.",
     )
     parser.add_argument(
         "--tw-win-bonus",
@@ -5518,6 +6579,17 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--pbrs-reward",
+        action="store_true",
+        help="Add recipe milestone shaping and apply PPO discount once per TextWorld action.",
+    )
+    parser.add_argument(
+        "--pbrs-reward-scale",
+        type=float,
+        default=1.0,
+        help="Multiplier for the shaping term when --pbrs-reward is enabled.",
+    )
+    parser.add_argument(
         "--grpo-group-size",
         type=int,
         default=None,
@@ -5536,10 +6608,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--train-max-sequences-per-pack",
         type=int,
-        default=16,
+        default=None,
         help=(
             "Maximum number of independent RLSamples in one packed training "
-            "microbatch; this is not a padded tensor batch dimension."
+            "microbatch; 0 means token-budget only. Defaults to 0 with "
+            "--global-batch-size, otherwise 16."
         ),
     )
     parser.add_argument(
@@ -5557,14 +6630,24 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help=(
             "Replay candidates retained locally for length-aware packing. "
-            "Defaults to 4 * --train-max-sequences-per-pack."
+            "Used only in fixed-pack mode; fixed-episode mode packs the whole "
+            "rank-local episode quota."
         ),
     )
     parser.add_argument(
         "--max-steps",
         type=int,
         default=5000,
-        help="Maximum optimizer steps to run before stopping the demo.",
+        help="Maximum optimizer steps and total steps for learning-rate scheduling.",
+    )
+    parser.add_argument(
+        "--stop-after-steps",
+        type=int,
+        default=0,
+        help=(
+            "Stop after this many optimizer updates without changing the "
+            "learning-rate schedule defined by --max-steps. 0 disables early stopping."
+        ),
     )
     parser.add_argument("--learning-rate", type=float, default=1e-6)
     parser.add_argument(
@@ -5578,11 +6661,50 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--weight-decay", type=float, default=0.0)
     parser.add_argument(
+        "--early-stop-kl", type=float, default=0.0,
+        help=(
+            "PPO/GIPO K2 guard: reject the entire optimizer window if any "
+            "pack's global response-token mean of half squared log-ratio "
+            "exceeds this threshold. Complete zero-loss backward, discard "
+            "gradients, and skip optimizer/LR/EMA updates. 0 disables it."
+        ),
+    )
+    parser.add_argument(
+        "--token-level-filter", action="store_true", default=False,
+        help=(
+            "Mask the policy loss of rank-local PPO action tokens whose half squared log-ratio exceeds "
+            "--token-filter-kl-threshold "
+            "instead of the --early-stop-kl window guard. Keep raw differentiable K3 "
+            "regularization on all response tokens, original loss normalizers, "
+            "Critic training and the full microbatch/update schedule."
+        ),
+    )
+    parser.add_argument(
+        "--token-filter-kl-threshold", type=float, default=0.01,
+        help=(
+            "Per-token K2 threshold used with --token-level-filter (default: 0.01). "
+            "Independent of --early-stop-kl. Must be finite and nonnegative; "
+            "0 retains only exact zero log-ratios, rather than disabling filtering."
+        ),
+    )
+    batch_mode = parser.add_mutually_exclusive_group()
+    batch_mode.add_argument(
+        "--global-batch-size",
+        type=int,
+        default=None,
+        help=(
+            "Exact global episode uses per optimizer update. Must be divisible "
+            "by --fsdp-world-size. Pack count/gradient accumulation is dynamic. "
+            "Replay reuse is unchanged; this does not imply unique episodes."
+        ),
+    )
+    batch_mode.add_argument(
         "--grad-accum-steps",
         type=int,
-        default=8,
+        default=None,
         help=(
-            "Fixed number of packs prepared per rank for each optimizer step."
+            "Legacy fixed number of packs per rank/update (default 8 without "
+            "--global-batch-size). Mutually exclusive with fixed-episode batching."
         ),
     )
     parser.add_argument(
@@ -5593,6 +6715,21 @@ def parse_args() -> argparse.Namespace:
         help="Policy objective clipping mode.",
     )
     parser.add_argument(
+        "--separate-critic-backbone",
+        action="store_true",
+        help="Train an independent PPO critic backbone on the FSDP trainer ranks.",
+    )
+    parser.add_argument(
+        "--ppo-gae-mode",
+        choices=("jit", "rollout"),
+        default="jit",
+        help=(
+            "jit computes GAE in the trainer. rollout reuses generation hidden "
+            "states for values, freezes GAE and returns before replay, and overrides "
+            "--ppo-advantage-normalization to optimizer_window (no EMA)."
+        ),
+    )
+    parser.add_argument(
         "--ppo-advantage-normalization",
         choices=("none", "optimizer_window", "ema_rms", "ema_zscore"),
         default="optimizer_window",
@@ -5600,6 +6737,15 @@ def parse_args() -> argparse.Namespace:
             "PPO actor-advantage normalization: exact full optimizer-window "
             "moments, historical EMA RMS/Z-score moments, or none. Defaults "
             "to optimizer_window."
+        ),
+    )
+    parser.add_argument(
+        "--window-advantage",
+        action="store_true",
+        help=(
+            "Use a no-gradient target pass and exact cross-rank advantage "
+            "normalization for each trainer-side PPO optimizer window. Overrides "
+            "--ppo-advantage-normalization to optimizer_window."
         ),
     )
     parser.add_argument(
@@ -5618,7 +6764,7 @@ def parse_args() -> argparse.Namespace:
         "--gae-lambda",
         type=float,
         default=0.95,
-        help="Trace parameter for on-the-fly token TD(lambda) targets.",
+        help="Trace parameter for token TD(lambda) targets in either GAE mode.",
     )
     parser.add_argument(
         "--value-loss-coef",
@@ -5676,8 +6822,9 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help=(
             "Maximum number of RL samples kept in each ReplayBufferActor. "
-            "Defaults to train_max_sequences_per_pack * "
-            "grad_accum_steps * 4."
+            "Defaults to 4 * global_batch_size / fsdp_world_size in "
+            "fixed-episode mode, or sequence_cap * grad_accum_steps * 4 "
+            "in fixed-pack mode (an unlimited cap uses 16 for defaults)."
         ),
     )
     parser.add_argument(
@@ -5698,16 +6845,17 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help=(
             "Minimum samples required in each trainer's replay buffer before "
-            "that trainer starts sampling. Defaults to "
-            "--train-max-sequences-per-pack."
+            "that trainer starts sampling. Defaults to the rank episode quota "
+            "capped by replay capacity in fixed-episode mode; otherwise the "
+            "sequence cap (16 when unlimited)."
         ),
     )
     parser.add_argument("--log-every", type=int, default=1)
     parser.add_argument(
         "--metrics-window-size",
         type=int,
-        default=1000,
-        help="Sliding window size for rollout metrics.",
+        default=192,
+        help="Number of recent episodes used for rollout metrics (default: 192).",
     )
     parser.add_argument(
         "--metrics-active-timeout-seconds",
@@ -5847,7 +6995,8 @@ def parse_args() -> argparse.Namespace:
         type=int,
         default=8,
         help=(
-            "Number of parallel TextWorld PPO episodes per rollout worker batch; "
+            "Maximum parallel TextWorld PPO episodes on distinct games per worker batch, "
+            "allocated from a shared shuffled game queue; "
             "also the default GRPO group size."
         ),
     )
@@ -5902,26 +7051,40 @@ def parse_args() -> argparse.Namespace:
             "--sapo-tau-pos and --sapo-tau-neg must be > 0, got "
             f"{args.sapo_tau_pos}, {args.sapo_tau_neg}"
         )
+    if args.train_max_sequences_per_pack is None:
+        args.train_max_sequences_per_pack = 0 if args.global_batch_size is not None else 16
+    if args.global_batch_size is None:
+        if args.grad_accum_steps is None:
+            args.grad_accum_steps = 8
+        default_rank_batch_size = (args.train_max_sequences_per_pack or 16) * args.grad_accum_steps
+    else:
+        default_rank_batch_size = max(1, args.global_batch_size // max(args.fsdp_world_size, 1))
     if args.replay_capacity is None:
-        args.replay_capacity = (
-            args.train_max_sequences_per_pack
-            * args.grad_accum_steps
-            * 4
-        )
+        args.replay_capacity = default_rank_batch_size * 4
     if args.train_pack_candidate_pool_size is None:
         args.train_pack_candidate_pool_size = (
-            args.train_max_sequences_per_pack * 4
+            (args.train_max_sequences_per_pack or 16) * 4
         )
     if args.replay_sample_timeout_seconds is None:
         args.replay_sample_timeout_seconds = 0.0
     if args.min_replay_size_per_rank is None:
-        args.min_replay_size_per_rank = args.train_max_sequences_per_pack
+        args.min_replay_size_per_rank = (
+            min(default_rank_batch_size, args.replay_capacity)
+            if args.global_batch_size is not None
+            else (args.train_max_sequences_per_pack or 16)
+        )
     if args.num_rollout_workers is None:
         args.num_rollout_workers = args.fsdp_world_size
     if args.grpo_group_size is None:
         args.grpo_group_size = args.rollout_batch_size
     if args.vllm_max_model_len is None:
         args.vllm_max_model_len = args.tw_history_token_window
+    if args.window_advantage:
+        if args.rl_algorithm != "ppo" or args.ppo_gae_mode != "jit":
+            parser.error("--window-advantage requires PPO with --ppo-gae-mode jit")
+        args.ppo_advantage_normalization = "optimizer_window"
+    if args.ppo_gae_mode == "rollout":
+        args.ppo_advantage_normalization = "optimizer_window"
     if args.log_dir is None:
         timestamp = time.strftime("%Y-%m-%d_%H-%M-%S")
         args.log_dir = os.path.join("runs", "TextWorld_FSDP", timestamp)
@@ -5932,6 +7095,27 @@ def parse_args() -> argparse.Namespace:
 
 def validate_args(args: argparse.Namespace) -> None:
     pick_dtype(args.dtype)
+    if getattr(args, "separate_critic_backbone", False):
+        if args.rl_algorithm != "ppo" or args.ppo_gae_mode != "jit":
+            raise ValueError(
+                "--separate-critic-backbone requires PPO with trainer-side JIT GAE. "
+                "The inference worker receives actor weights only."
+            )
+    early_stop_kl = getattr(args, "early_stop_kl", 0.0)
+    if not math.isfinite(early_stop_kl) or early_stop_kl < 0:
+        raise ValueError("--early-stop-kl must be finite and nonnegative (0 disables it)")
+    token_filter_kl_threshold = getattr(args, "token_filter_kl_threshold", 0.01)
+    if not math.isfinite(token_filter_kl_threshold) or token_filter_kl_threshold < 0:
+        raise ValueError("--token-filter-kl-threshold must be finite and nonnegative")
+    if early_stop_kl > 0 and args.rl_algorithm != "ppo":
+        raise ValueError("--early-stop-kl currently supports --rl-algorithm ppo only")
+    if getattr(args, "token_level_filter", False) and args.rl_algorithm != "ppo":
+        raise ValueError("--token-level-filter requires --rl-algorithm ppo")
+    if args.ppo_gae_mode == "rollout":
+        if args.rl_algorithm != "ppo":
+            raise ValueError("--ppo-gae-mode rollout requires --rl-algorithm ppo.")
+        if args.ppo_advantage_normalization != "optimizer_window":
+            raise ValueError("Rollout GAE requires optimizer_window normalization.")
     if args.tw_game_limit is not None and args.tw_game_limit < 1:
         raise ValueError("--tw-game-limit must be >= 1 when set")
     if args.tw_max_episode_steps < 1:
@@ -5940,6 +7124,14 @@ def validate_args(args: argparse.Namespace) -> None:
         raise ValueError("--tw-history-token-window must be >= 1")
     if args.gae_gamma < 0:
         raise ValueError("--gae-gamma must be >= 0")
+    if getattr(args, "pbrs_reward", False):
+        if args.rl_algorithm != "ppo":
+            raise ValueError("--pbrs-reward requires --rl-algorithm ppo")
+        if not 0.0 < args.gae_gamma <= 1.0:
+            raise ValueError("--pbrs-reward requires --gae-gamma in (0, 1]")
+    pbrs_reward_scale = getattr(args, "pbrs_reward_scale", 1.0)
+    if not math.isfinite(pbrs_reward_scale) or pbrs_reward_scale < 0:
+        raise ValueError("--pbrs-reward-scale must be finite and nonnegative")
     if not 0.0 <= args.gae_lambda <= 1.0:
         raise ValueError("--gae-lambda must be in [0, 1]")
     if args.value_loss_coef < 0:
@@ -5950,16 +7142,26 @@ def validate_args(args: argparse.Namespace) -> None:
             "TextWorld token-window transcript mode is enabled"
         )
     load_textworld_game_files(args)
-    if args.grad_accum_steps < 1:
-        raise ValueError("--grad-accum-steps must be >= 1")
+    global_batch_size = getattr(args, "global_batch_size", None)
+    if global_batch_size is not None:
+        if global_batch_size < 1:
+            raise ValueError("--global-batch-size must be >= 1")
+        if args.fsdp_world_size < 1 or global_batch_size % args.fsdp_world_size != 0:
+            raise ValueError("--global-batch-size must be divisible by --fsdp-world-size")
+        if args.grad_accum_steps is not None:
+            raise ValueError("--global-batch-size and --grad-accum-steps are mutually exclusive")
+    elif args.grad_accum_steps is None or args.grad_accum_steps < 1:
+        raise ValueError("--grad-accum-steps must be >= 1 in fixed-pack mode")
     if args.max_steps < 1:
         raise ValueError("--max-steps must be >= 1")
+    if args.stop_after_steps < 0:
+        raise ValueError("--stop-after-steps must be >= 0")
     if args.learning_rate < 0:
         raise ValueError("--learning-rate must be >= 0")
     if args.lr_warmup_steps < 0:
         raise ValueError("--lr-warmup-steps must be >= 0")
-    if args.train_max_sequences_per_pack < 1:
-        raise ValueError("--train-max-sequences-per-pack must be >= 1")
+    if args.train_max_sequences_per_pack < 0:
+        raise ValueError("--train-max-sequences-per-pack must be >= 0 (0 means token-budget only)")
     if args.train_pack_candidate_pool_size < 1:
         raise ValueError("--train-pack-candidate-pool-size must be >= 1")
     if args.train_token_budget < args.max_length:
