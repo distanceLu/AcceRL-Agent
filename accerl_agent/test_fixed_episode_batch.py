@@ -9,7 +9,7 @@ import __future__
 import argparse
 import ast
 import contextlib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import io
 import math
 import os
@@ -63,14 +63,14 @@ def _production(collectives):
         raise AssertionError("Production fixed-episode trainer interface is incomplete")
     worker_class = ast.ClassDef(name="Worker", bases=[], keywords=[], body=methods, decorator_list=[])
     top_level = [n for n in tree.body if (
-        isinstance(n, ast.ClassDef) and n.name in {"PreparedVarlenPack", "PPOFlatTokenView"}
+        isinstance(n, ast.ClassDef) and n.name in {"PreparedVarlenPack", "PPOValueView", "PPOFlatTokenView"}
     ) or (
         isinstance(n, ast.FunctionDef) and n.name in {"_make_ppo_varlen_batch_unchecked", "parse_args", "validate_args"}
     )]
     module = ast.fix_missing_locations(ast.Module(body=top_level + [worker_class], type_ignores=[]))
     namespace = dict(
         __name__=__name__, argparse=argparse, os=os, time=time, torch=torch, math=math,
-        dataclass=dataclass, RawPPOSample=RawPPOSample, GRPOSample=GRPOSample,
+        dataclass=dataclass, field=field, RawPPOSample=RawPPOSample, GRPOSample=GRPOSample,
         ray=SimpleNamespace(get=lambda result: result), dist=collectives,
         pack_sequence_indices=pack_sequence_indices, split_packs_to_count=split_packs_to_count,
         pick_dtype=lambda value: None, load_textworld_game_files=lambda args: [],
@@ -111,6 +111,7 @@ class FixedEpisodeWindowTests(unittest.TestCase):
         worker.loss_pg = object()
         worker.research = None
         worker.optimizer_step = 4
+        worker.published_optimizer_steps = {2: 5}
         worker.pending_prepared_samples = []
         worker.get_replay_stats = Mock(return_value={"size": 64, "capacity": 64})
         worker._wait_for_replay_warmup = Mock(return_value={"size": 64, "capacity": 64})
@@ -187,7 +188,7 @@ class FixedEpisodeWindowTests(unittest.TestCase):
         window = worker._prepare_varlen_optimizer_window(7)
         self.assert_window(window, 16)
         self.assertEqual(sum(len(pack.telemetry_samples) for pack in window), 64)
-        self.assertEqual(sum(pack.version_lag_sum for pack in window), 5 * 64)
+        self.assertEqual(sum(pack.version_lag_sum for pack in window), 2 * 64)
         for pack in window:
             self.assertEqual(pack.batch["raw_advantages"].tolist(), [0.5] * pack.sample_count)
             self.assertEqual(pack.batch["returns"].tolist(), [1.5] * pack.sample_count)

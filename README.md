@@ -518,7 +518,7 @@ than full training resume.
 | `TextWorld/RewardEpisodes` | Number of ended episodes with reward in that window. |
 | `TextWorld/InvalidActionRate` | Fraction of invalid actions. |
 | `Replay/FillRatio` | Replay-buffer fill ratio. |
-| `Replay/TrainSampleTrainerVersionLagMean` | Version lag between training samples and the current trainer. |
+| `Replay/TrainSampleTrainerVersionLagMean` | Mean lag in optimizer steps between the trainer and sampled behavior policies, averaged over committed updates in each sync segment. |
 | `Rollout/ActiveWorkers` | Number of rollout workers active within the configured timeout. |
 | `Rollout/EpisodesPerSec` | Completed TextWorld episodes per second. |
 | `Rollout/InferenceWaitFraction` | Fraction of aggregate worker time spent waiting for inference. |

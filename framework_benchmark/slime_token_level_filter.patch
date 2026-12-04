@@ -1,0 +1,829 @@
+--- a/slime/utils/arguments.py
++++ b/slime/utils/arguments.py
+@@ -896,6 +896,15 @@
+                     "this threshold. Complete zero-loss backward, discard accumulated "
+                     "gradients, and skip optimizer/LR steps. 0 disables the guard. "
+                     "Currently supports TP=PP=CP=1 with DP/EP."
++                ),
++            )
++            parser.add_argument(
++                "--token-level-filter", action="store_true", default=False,
++                help=(
++                    "Use rank-local PPO action-token filtering instead of the --early-stop-kl guard. "
++                    "Mask tokens with 0.5 * (new_logprob - old_logprob)^2 > 0.01; preserve "
++                    "original loss normalizers and update after all scheduled microbatches. "
++                    "Currently supports TP=PP=CP=1 with DP/EP and no MoE auxiliary/z-loss."
+                 ),
+             )
+             parser.add_argument(
+--- a/slime/utils/ppo_early_stop.py
++++ b/slime/utils/ppo_early_stop.py
+@@ -11,6 +11,9 @@
+     threshold = getattr(args, "early_stop_kl", 0.0)
+     if not math.isfinite(threshold) or threshold < 0:
+         raise ValueError("--early-stop-kl must be finite and nonnegative (0 disables it).")
++    if getattr(args, "token_level_filter", False):
++        validate_ppo_token_filter_args(args)
++        return
+     if threshold == 0:
+         return
+     if getattr(args, "train_backend", "megatron") != "megatron":
+@@ -27,6 +30,95 @@
+         "recompute_loss_function", "enable_mtp_training", "use_tis", "get_mismatch_metrics",
+     )):
+         raise ValueError("--early-stop-kl does not support loss recomputation, MTP, or TIS/mismatch metrics.")
++
++
++def validate_ppo_token_filter_args(args):
++    if getattr(args, "train_backend", "megatron") != "megatron":
++        raise ValueError("--token-level-filter requires the Megatron train backend.")
++    if args.advantage_estimator != "ppo" or args.loss_type != "policy_loss":
++        raise ValueError("--token-level-filter requires PPO with policy_loss.")
++    if any(getattr(args, key, 1) != 1 for key in (
++        "tensor_model_parallel_size", "pipeline_model_parallel_size", "context_parallel_size",
++    )):
++        raise ValueError("--token-level-filter currently requires TP=PP=CP=1 (DP and EP are supported).")
++    if any(getattr(args, key, False) for key in (
++        "recompute_loss_function", "enable_mtp_training", "use_tis", "get_mismatch_metrics",
++        "use_opsm", "custom_pg_loss_reducer_function_path",
++    )):
++        raise ValueError(
++            "--token-level-filter does not support loss recomputation, MTP, TIS/mismatch metrics, "
++            "OPSM, or custom policy loss reducers."
++        )
++    aux_coeff = getattr(args, "moe_aux_loss_coeff", 0.0)
++    aux_coeffs = aux_coeff if isinstance(aux_coeff, (list, tuple)) else [aux_coeff]
++    if any(value not in (None, 0.0) for value in aux_coeffs) or getattr(args, "moe_z_loss_coeff", None) not in (None, 0.0):
++        raise ValueError("--token-level-filter requires MoE auxiliary loss and z-loss to be disabled.")
++
++
++@dataclass
++class PPOTokenFilterState:
++    """Rank-local token rejection; only window-end statistics are DP-reduced.
++
++    Rejected terms retain their original normalizers and contribute zero.
++    Nonfinite action log-ratios invalidate the window rather than attempting
++    to recover an already nonfinite model backward graph.
++    """
++
++    threshold: float = 0.01
++    stats: torch.Tensor | None = None
++    kept_tokens: int = 0
++    nonfinite_tokens: int = 0
++    invalid_microbatches: int = 0
++
++    @torch.no_grad()
++    def observe(self, new_log_probs, old_log_probs, mask):
++        if new_log_probs.shape != old_log_probs.shape or new_log_probs.shape != mask.shape:
++            raise ValueError("K2 logprobs and action-token mask must have the same shape.")
++        action = mask.to(device=new_log_probs.device, dtype=torch.bool)
++        delta = new_log_probs.detach().double() - old_log_probs.detach().double()
++        finite = torch.isfinite(delta)
++        k2 = 0.5 * delta.square()
++        keep = action & finite & (k2 <= self.threshold)
++        stats = torch.stack((
++            k2[action & finite].sum(),
++            action.double().sum(),
++            keep.double().sum(),
++            (action & ~finite).double().sum(),
++            k2[keep].sum(),
++            k2.new_zeros(()),
++        ))
++        self.stats = stats if self.stats is None else self.stats + stats
++        return keep
++
++    @torch.no_grad()
++    def invalidate(self):
++        """Record an unsafe model/loss input independently of K2 masking."""
++        self.stats[5] += 1
++
++    @torch.no_grad()
++    def finalize(self, group=None):
++        if self.stats is None:
++            raise RuntimeError("Token filtering requires at least one observed microbatch.")
++        stats = self.stats.clone()
++        if dist.is_initialized():
++            dist.all_reduce(stats, op=dist.ReduceOp.SUM, group=group)
++        squared_sum, count, kept, nonfinite, kept_sum, invalid = stats.tolist()
++        self.kept_tokens = int(kept)
++        self.nonfinite_tokens = int(nonfinite)
++        self.invalid_microbatches = int(invalid)
++        raw_k2 = math.inf if nonfinite else squared_sum / max(count, 1)
++        return {
++            "k2_kl": raw_k2,
++            "token_filter/action_tokens": int(count),
++            "token_filter/kept_tokens": self.kept_tokens,
++            "token_filter/masked_tokens": int(count - kept),
++            "token_filter/masked_fraction": (count - kept) / max(count, 1),
++            "token_filter/nonfinite_tokens": self.nonfinite_tokens,
++            "token_filter/invalid_microbatches": self.invalid_microbatches,
++            "token_filter/k2_kl": raw_k2,
++            "token_filter/kept_k2_kl": kept_sum / max(kept, 1),
++            "token_filter/threshold": self.threshold,
++        }
+ 
+ 
+ def zero_policy_loss(logits, args, batch):
+--- a/slime/backends/megatron_utils/loss.py
++++ b/slime/backends/megatron_utils/loss.py
+@@ -879,6 +879,90 @@
+     return pg_loss, loss_masks, metrics
+ 
+ 
++def token_filtered_policy_loss(args, batch, logits, old_log_probs, log_probs, advantages, entropy):
++    """Filter rank-local action tokens without changing rollout denominators.
++
++    Select/sanitize before exponentiation. A masked position contributes no
++    direct PG, entropy or reference-KL loss, but remains in the model context.
++    """
++    action = torch.cat(batch["loss_masks"]).to(log_probs.device).bool()
++    keep = args._ppo_token_filter_state.observe(log_probs, old_log_probs, action)
++    # A non-action logit can still poison the shared softmax/model backward
++    # even when its direct loss is masked. Bound temporary boolean storage
++    # rather than allocating an isfinite tensor for the entire [T, V] output.
++    finite_inputs = [torch.isfinite(chunk).all() for chunk in logits.reshape(-1).split(1 << 24)]
++    finite_inputs.append(torch.isfinite(advantages[keep]).all())
++    if args.entropy_coef != 0:
++        finite_inputs.append(torch.isfinite(torch.cat(entropy, dim=0)[keep]).all())
++    if args.use_kl_loss:
++        finite_inputs.append(torch.isfinite(torch.cat(batch["ref_log_probs"], dim=0)[keep]).all())
++    if not torch.stack(finite_inputs).all():
++        args._ppo_token_filter_state.invalidate()
++        return zero_policy_loss(logits, args, batch)
++    if not keep.any() or not (torch.isfinite(log_probs[action]) & torch.isfinite(old_log_probs[action])).all():
++        # Keep all ranks on the same forward/backward schedule, including
++        # a rank whose entire pack is rejected. Nonfinite action logprobs
++        # are a fatal window error checked after the schedule completes.
++        return zero_policy_loss(logits, args, batch)
++
++    loss_masks = list(keep.split(batch["response_lengths"]))
++    denoms = batch.get("rollout_mask_sums")
++    if denoms is None:
++        denoms = [mask.sum() for mask in batch["loss_masks"]]
++    reduce_loss = get_sum_of_sample_mean(
++        batch["total_lengths"], batch["response_lengths"], loss_masks,
++        denoms, args.calculate_per_token_loss,
++    )
++
++    def retained(tensor):
++        # Multiplying a computed Inf/NaN by a zero mask is insufficient.
++        return torch.where(keep, tensor, torch.zeros_like(tensor))
++
++    safe_log_probs = retained(log_probs)
++    safe_old_log_probs = retained(old_log_probs)
++    ppo_kl = safe_old_log_probs - safe_log_probs
++    pg_loss, pg_clipfrac = compute_policy_loss(
++        ppo_kl, retained(advantages), args.eps_clip, args.eps_clip_high,
++    )
++    pg_loss = reduce_loss(pg_loss)
++    entropy_values = torch.cat(entropy, dim=0)
++    if args.entropy_coef == 0:
++        # Entropy is diagnostic only in this case; keep a bad diagnostic
++        # value and its backward graph out of the policy update entirely.
++        entropy_values = entropy_values.detach()
++        entropy_values = torch.where(torch.isfinite(entropy_values), entropy_values, torch.zeros_like(entropy_values))
++    entropy_loss = reduce_loss(retained(entropy_values))
++    loss = pg_loss if args.entropy_coef == 0 else pg_loss - args.entropy_coef * entropy_loss
++    reported_loss = {
++        "loss": loss.detach(),
++        "pg_loss": pg_loss.detach(),
++        "entropy_loss": entropy_loss.detach(),
++        "pg_clipfrac": reduce_loss(pg_clipfrac).detach(),
++        "ppo_kl": reduce_loss(ppo_kl).detach(),
++    }
++    kl_loss = None
++    if args.use_kl_loss:
++        ref_log_probs = retained(torch.cat(batch["ref_log_probs"], dim=0))
++        importance_ratio = torch.exp(safe_log_probs - safe_old_log_probs) if args.use_unbiased_kl else None
++        kl = compute_approx_kl(
++            safe_log_probs, ref_log_probs, kl_loss_type=args.kl_loss_type,
++            importance_ratio=importance_ratio,
++        )
++        kl_loss = reduce_loss(kl)
++        loss = loss + args.kl_loss_coef * kl_loss
++        reported_loss["loss"] = loss.detach()
++    if batch.get("rollout_log_probs"):
++        rollout_log_probs = retained(torch.cat(batch["rollout_log_probs"], dim=0))
++        compared = safe_log_probs if args.use_rollout_logprobs else safe_old_log_probs
++        reported_loss["train_rollout_logprob_abs_diff"] = reduce_loss((compared - rollout_log_probs).abs()).detach()
++    if kl_loss is not None:
++        reported_loss["kl_loss"] = kl_loss.detach()
++    if "opd_reverse_kl" in batch:
++        opd_reverse_kl = retained(torch.cat(batch["opd_reverse_kl"], dim=0))
++        reported_loss["opd_reverse_kl"] = reduce_loss(opd_reverse_kl).detach()
++    return loss, reported_loss
++
++
+ def policy_loss_function(
+     args: Namespace,
+     batch: RolloutBatch,
+@@ -927,7 +1011,8 @@
+ 
+     log_probs = log_probs_and_entropy["log_probs"]
+     if not args.use_rollout_logprobs and not old_log_probs:
+-        if getattr(args, "_ppo_early_stop_state", None) is not None:
++        if (getattr(args, "_ppo_early_stop_state", None) is not None
++                or getattr(args, "_ppo_token_filter_state", None) is not None):
+             raise ValueError("K2 early stopping requires precomputed old policy logprobs.")
+         old_log_probs = [log_prob.detach() for log_prob in log_probs]
+     train_log_probs_for_tis = batch.get("log_probs")
+@@ -982,6 +1067,12 @@
+     if os.environ.get("TW_RATIO_DIAGNOSTICS") == "1":
+         from framework_benchmark.ratio_diagnostics import capture
+         capture(args, batch, old_log_probs, log_probs, advantages)
++
++    if getattr(args, "_ppo_token_filter_state", None) is not None:
++        return token_filtered_policy_loss(
++            args, batch, logits, old_log_probs, log_probs, advantages,
++            log_probs_and_entropy["entropy"],
++        )
+ 
+     early_stop = getattr(args, "_ppo_early_stop_state", None)
+     if early_stop is not None:
+--- a/slime/backends/megatron_utils/model.py
++++ b/slime/backends/megatron_utils/model.py
+@@ -30,7 +30,7 @@
+     from megatron.core.utils import unwrap_model
+ from slime.utils import logging_utils
+ from slime.utils.memory_utils import clear_memory
+-from slime.utils.ppo_early_stop import PPOEarlyStopState
++from slime.utils.ppo_early_stop import PPOEarlyStopState, PPOTokenFilterState
+ 
+ from .checkpoint import load_checkpoint, save_checkpoint
+ from .cp_utils import reduce_train_step_metrics
+@@ -641,9 +641,14 @@
+     # Forward pass.
+     forward_backward_func = get_forward_backward_func()
+     early_stop = None
+-    if args.loss_type == "policy_loss" and getattr(args, "early_stop_kl", 0.0) > 0:
+-        early_stop = PPOEarlyStopState(args.early_stop_kl)
++    token_filter = None
++    if args.loss_type == "policy_loss":
++        if getattr(args, "token_level_filter", False):
++            token_filter = PPOTokenFilterState()
++        elif getattr(args, "early_stop_kl", 0.0) > 0:
++            early_stop = PPOEarlyStopState(args.early_stop_kl)
+     args._ppo_early_stop_state = early_stop
++    args._ppo_token_filter_state = token_filter
+     try:
+         losses_reduced = forward_backward_func(
+             forward_step_func=_wrap_forward_step_with_microbatch_pbar(forward_step, microbatch_pbar),
+@@ -657,8 +662,14 @@
+         )
+     finally:
+         args._ppo_early_stop_state = None
++        args._ppo_token_filter_state = None
+ 
+     discarded = early_stop is not None and early_stop.stop_ppo
++    token_filter_metrics = None
++    if token_filter is not None:
++        token_filter_metrics = token_filter.finalize(group=mpu.get_data_parallel_group(with_context_parallel=True))
++        discarded = (token_filter.kept_tokens == 0 or token_filter.nonfinite_tokens > 0
++                     or token_filter.invalid_microbatches > 0)
+     valid_step = not discarded
+     grad_norm = 0.0 if discarded else float("nan")
+     if valid_step and not getattr(args, "check_for_nan_in_loss_and_grad", True):
+@@ -713,6 +724,14 @@
+                     early_stop.threshold, early_stop.first_stopped_microbatch,
+                 )
+             loss_reduced.update(early_stop.metrics())
++        if token_filter_metrics is not None:
++            # Already DP-reduced counts/means: do not pass through the loss
++            # reducer (which would divide them by the original batch size).
++            if discarded:
++                loss_reduced = {key: 0.0 for key in loss_reduced}
++            loss_reduced.update(token_filter_metrics)
++            loss_reduced["early_stop"] = 0.0
++            loss_reduced["optimizer_step_skipped"] = float(not valid_step)
+         return loss_reduced, grad_norm
+     return {}, grad_norm
+ 
+--- a/tests/test_ppo_early_stop.py
++++ b/tests/test_ppo_early_stop.py
+@@ -23,7 +23,7 @@
+ ROOT = Path(__file__).resolve().parents[1]
+ 
+ def _args(**overrides):
+-    values = dict(early_stop_kl=0.05, advantage_estimator='ppo', loss_type='policy_loss', tensor_model_parallel_size=1, pipeline_model_parallel_size=1, context_parallel_size=1, expert_model_parallel_size=3, recompute_loss_function=False, enable_mtp_training=False, use_tis=False, get_mismatch_metrics=False, custom_megatron_before_train_step_hook_path=None, data_pad_size_multiplier=128, allgather_cp=False, seq_length=16, micro_batch_size=1, decoder_seq_length=None, check_for_nan_in_loss_and_grad=True, ci_test=False, calculate_per_token_loss=False, rollout_top_p=1.0, use_rollout_logprobs=False, use_opsm=False, eps_clip=0.1, eps_clip_high=0.1, custom_pg_loss_reducer_function_path=None, entropy_coef=0.0, use_kl_loss=False, use_unbiased_kl=False, kl_loss_type='k2', kl_loss_coef=0.1, value_clip=0.2)
++    values = dict(early_stop_kl=0.05, token_level_filter=False, advantage_estimator='ppo', loss_type='policy_loss', tensor_model_parallel_size=1, pipeline_model_parallel_size=1, context_parallel_size=1, expert_model_parallel_size=3, recompute_loss_function=False, enable_mtp_training=False, use_tis=False, get_mismatch_metrics=False, custom_megatron_before_train_step_hook_path=None, data_pad_size_multiplier=128, allgather_cp=False, seq_length=16, micro_batch_size=1, decoder_seq_length=None, check_for_nan_in_loss_and_grad=True, ci_test=False, calculate_per_token_loss=False, rollout_top_p=1.0, use_rollout_logprobs=False, use_opsm=False, eps_clip=0.1, eps_clip_high=0.1, custom_pg_loss_reducer_function_path=None, entropy_coef=0.0, use_kl_loss=False, use_unbiased_kl=False, kl_loss_type='k2', kl_loss_coef=0.1, value_clip=0.2)
+     values.update(overrides)
+     return SimpleNamespace(**values)
+ 
+@@ -89,12 +89,12 @@
+         patches._patch_attr(guard.dist, 'is_initialized', lambda : False)
+         patches._patch_attr(guard.dist, 'all_reduce', lambda *args, **kwargs: None)
+         mpu = SimpleNamespace(get_context_parallel_world_size=lambda : 1, get_data_parallel_world_size=lambda **kwargs: 1, get_data_parallel_group=lambda **kwargs: None, is_pipeline_last_stage=lambda **kwargs: True)
+-        self.ns = dict(torch=torch, math=math, os=os, partial=partial, mpu=mpu, dist=guard.dist, logger=logging.getLogger(__name__), PPOEarlyStopState=guard.PPOEarlyStopState, zero_policy_loss=guard.zero_policy_loss, get_args=lambda : self.args, get_batch=lambda iterator, *args: next(iterator), _with_rollout_top_p_token_keys=lambda args, keys: keys, _wrap_forward_step_with_microbatch_pbar=lambda fn, pbar: fn, get_forward_backward_func=lambda : self.pipeline, get_rollout_top_p_logprob_kwargs=lambda args, batch: {}, get_log_probs_and_entropy=lambda logits, **kwargs: (None, {'log_probs': [logits.flatten()], 'entropy': [torch.zeros_like(logits.flatten())]}), get_values=lambda logits, **kwargs: (None, {'values': [logits.flatten()]}), all_gather_with_cp=lambda tensor, *args: tensor, compute_opsm_mask=lambda **kwargs: (torch.ones_like(torch.cat(kwargs['full_log_probs'])), torch.tensor(0.0)), compute_approx_kl=lambda logits, reference, **kwargs: torch.zeros_like(logits))
++        self.ns = dict(torch=torch, math=math, os=os, partial=partial, mpu=mpu, dist=guard.dist, logger=logging.getLogger(__name__), PPOEarlyStopState=guard.PPOEarlyStopState, PPOTokenFilterState=guard.PPOTokenFilterState, zero_policy_loss=guard.zero_policy_loss, get_args=lambda : self.args, get_batch=lambda iterator, *args: next(iterator), _with_rollout_top_p_token_keys=lambda args, keys: keys, _wrap_forward_step_with_microbatch_pbar=lambda fn, pbar: fn, get_forward_backward_func=lambda : self.pipeline, get_rollout_top_p_logprob_kwargs=lambda args, batch: {}, get_log_probs_and_entropy=lambda logits, **kwargs: (None, {'log_probs': [logits.flatten()], 'entropy': [torch.zeros_like(logits.flatten())]}), get_values=lambda logits, **kwargs: (None, {'values': [logits.flatten()]}), all_gather_with_cp=lambda tensor, *args: tensor, compute_opsm_mask=lambda **kwargs: (torch.ones_like(torch.cat(kwargs['full_log_probs'])), torch.tensor(0.0)), compute_approx_kl=lambda logits, reference, **kwargs: torch.zeros_like(logits))
+         _load_functions('slime/utils/ppo_utils.py', ['compute_policy_loss'], self.ns)
+         self.policy_loss = Mock(wraps=self.ns['compute_policy_loss'])
+         self.ns['compute_policy_loss'] = self.policy_loss
+         _load_functions('slime/backends/megatron_utils/cp_utils.py', ['get_sum_of_sample_mean', 'reduce_train_step_metrics'], self.ns)
+-        _load_functions('slime/backends/megatron_utils/loss.py', ['policy_loss_function', 'value_loss_function', 'loss_function'], self.ns)
++        _load_functions('slime/backends/megatron_utils/loss.py', ['policy_loss_function', 'token_filtered_policy_loss', 'value_loss_function', 'loss_function'], self.ns)
+         _load_functions('slime/backends/megatron_utils/model.py', ['train_one_step'], self.ns)
+ 
+     def batch(self, delta, offset=0.0):
+--- /dev/null
++++ b/tests/test_ppo_token_filter.py
+@@ -0,0 +1,368 @@
++"""CPU checks of independent token rejection and production PPO accumulation."""
++
++import argparse
++import copy
++import json
++import math
++import os
++import shlex
++import subprocess
++import tempfile
++import unittest
++from pathlib import Path
++from unittest.mock import patch
++
++import torch
++
++from slime.utils import ppo_early_stop as guard
++import test_ppo_early_stop as early_tests
++from test_ppo_early_stop import (
++    _CPUTraining,
++    _args,
++    _assert_same_state,
++    _load_functions,
++)
++
++NUM_GPUS = 0
++
++
++class _TokenTraining(_CPUTraining):
++    """Use variable numbers of episodes and response tokens in each pack."""
++
++    def __init__(self, patches, **overrides):
++        super().__init__(patches, token_level_filter=True, **overrides)
++        self.filter_states = []
++
++    def batch(self, deltas, lengths=None, masks=None, advantages=None):
++        deltas = torch.as_tensor(deltas, dtype=torch.float32).reshape(-1)
++        count = deltas.numel()
++        lengths = lengths or [count]
++        assert sum(lengths) == count
++        masks = torch.ones(count) if masks is None else torch.as_tensor(masks, dtype=torch.float32)
++        advantages = (
++            torch.ones(count) if advantages is None else torch.as_tensor(advantages, dtype=torch.float32)
++        )
++        old = self.model.weight.detach().expand(count).clone() - deltas
++        loss_masks = list(masks.split(lengths))
++        return dict(
++            tokens=torch.zeros(count),
++            unconcat_tokens=[torch.zeros(length, dtype=torch.long) for length in lengths],
++            multimodal_train_inputs=None,
++            packed_seq_params=None,
++            full_loss_masks=masks.clone(),
++            loss_masks=loss_masks,
++            total_lengths=list(lengths),
++            response_lengths=list(lengths),
++            log_probs=list(old.split(lengths)),
++            rollout_log_probs=list(old.clone().split(lengths)),
++            advantages=list(advantages.split(lengths)),
++            rollout_mask_sums=[mask.sum() for mask in loss_masks],
++            values=[torch.zeros(length) for length in lengths],
++            returns=[torch.ones(length) for length in lengths],
++            ref_log_probs=list(old.clone().split(lengths)),
++        )
++
++    def pipeline(self, **kwargs):
++        self.filter_states.append(self.args._ppo_token_filter_state)
++        return super().pipeline(**kwargs)
++
++    def run_batches(self, batches, global_batch_size=None):
++        if global_batch_size is None:
++            global_batch_size = sum(len(batch['response_lengths']) for batch in batches)
++        return self.ns['train_one_step'](
++            self.args, 0, 0, [iter(batches)], [self.model], self.optimizer,
++            self.scheduler, len(batches), global_batch_size,
++        )
++
++
++class PPOTokenFilterTests(unittest.TestCase):
++    _patch_attr = early_tests.PPOEarlyStopTests._patch_attr
++    _remove_env = early_tests.PPOEarlyStopTests._remove_env
++
++    def test_actual_argument_provider_parses_opt_in_filter_and_keeps_old_defaults(self):
++        namespace = {'argparse': argparse, 'json': json, 'os': os}
++        _load_functions(
++            'slime/utils/arguments.py', ['reset_arg', 'get_slime_extra_args_provider'], namespace,
++        )
++        parser = namespace['get_slime_extra_args_provider']()(argparse.ArgumentParser())
++        defaults = parser.parse_args(['--rollout-batch-size', '192'])
++        assert defaults.token_level_filter is False
++        assert defaults.early_stop_kl == 0.0
++        enabled = parser.parse_args([
++            '--rollout-batch-size', '192', '--token-level-filter', '--early-stop-kl', '0.02',
++        ])
++        assert enabled.token_level_filter is True
++        assert enabled.early_stop_kl == 0.02
++
++    def test_textworld_script_forwards_filter_without_changing_episode_batch(self):
++        script = early_tests.ROOT.parent / 'AcceRL-Agent/framework_benchmark/train_textworld_ppo.sh'
++        if not script.is_file():
++            self.skipTest('TextWorld benchmark checkout is not present')
++        with tempfile.TemporaryDirectory(prefix='slime-token-filter-command-') as directory:
++            root = Path(directory)
++            hf = root / 'hf'
++            hf.mkdir()
++            (hf / 'config.json').write_text('{}')
++            checkpoint = root / 'checkpoint'
++            checkpoint.mkdir()
++            prompts = root / 'prompts.jsonl'
++            prompts.write_text('{}\n')
++            environment = os.environ | {
++                'DRY_RUN': '1', 'HF_CHECKPOINT': str(hf),
++                'MEGATRON_CHECKPOINT': str(checkpoint), 'PROMPT_DATA': str(prompts),
++                'LOG_DIR': str(root / 'unused-run'),
++            }
++            result = subprocess.run(
++                ['bash', str(script), '--token-level-filter'], env=environment,
++                check=True, text=True, capture_output=True,
++            )
++            command = shlex.split(result.stdout)
++            assert command.count('--token-level-filter') == 1
++            assert command[command.index('--rollout-batch-size') + 1] == '192'
++            assert command[command.index('--global-batch-size') + 1] == '192'
++            assert '--use-dynamic-batch-size' in command
++            assert command[command.index('--early-stop-kl') + 1] == '0.01'
++            assert not (root / 'unused-run').exists()
++
++    def test_local_masks_do_not_collect_or_latch(self):
++        state = guard.PPOTokenFilterState()
++        with patch.object(guard.dist, 'is_initialized', return_value=True), patch.object(
++            guard.dist, 'all_reduce', side_effect=AssertionError('observe must stay rank-local')
++        ):
++            keep = state.observe(
++                torch.tensor([0.0, 0.2, -0.2]), torch.zeros(3), torch.ones(3)
++            )
++            torch.testing.assert_close(keep, torch.tensor([True, False, False]))
++            keep = state.observe(torch.zeros(2), torch.zeros(2), torch.ones(2))
++            torch.testing.assert_close(keep, torch.ones(2, dtype=torch.bool))
++
++    def test_threshold_is_inclusive_and_applies_only_to_action_tokens(self):
++        state = guard.PPOTokenFilterState(threshold=0.125)
++        delta = torch.tensor([0.5, -0.5, math.nextafter(0.5, math.inf), math.nan], dtype=torch.float64)
++        keep = state.observe(delta, torch.zeros_like(delta), torch.tensor([1, 1, 1, 0]))
++        torch.testing.assert_close(keep, torch.tensor([True, True, False, False]))
++        metrics = state.finalize()
++        assert metrics['token_filter/action_tokens'] == 3
++        assert metrics['token_filter/kept_tokens'] == 2
++        assert metrics['token_filter/masked_tokens'] == 1
++        assert metrics['token_filter/nonfinite_tokens'] == 0
++        assert math.isclose(metrics['token_filter/masked_fraction'], 1 / 3)
++
++    def test_nonfinite_and_extreme_tokens_are_rejected_without_fp32_overflow(self):
++        state = guard.PPOTokenFilterState()
++        delta = torch.tensor([0.0, 1e20, math.nan, math.inf, -math.inf, math.nan])
++        keep = state.observe(delta, torch.zeros_like(delta), torch.tensor([1, 1, 1, 1, 1, 0]))
++        torch.testing.assert_close(keep, torch.tensor([True, False, False, False, False, False]))
++        metrics = state.finalize()
++        assert metrics['token_filter/action_tokens'] == 5
++        assert metrics['token_filter/kept_tokens'] == 1
++        assert metrics['token_filter/masked_tokens'] == 4
++        assert metrics['token_filter/nonfinite_tokens'] == 3
++        assert metrics['token_filter/kept_k2_kl'] == 0
++
++    def test_filter_shape_mismatches_are_rejected(self):
++        with self.assertRaisesRegex(ValueError, 'same shape'):
++            guard.PPOTokenFilterState().observe(torch.zeros(2), torch.zeros(1), torch.ones(2))
++
++    def test_middle_rejection_preserves_previous_and_later_gradients_and_updates(self):
++        training = _TokenTraining(self, early_stop_kl=1e-9)
++        before = training.model.weight.detach().clone()
++        metrics, _ = training.run_batches([
++            training.batch([0.01]), training.batch([1000.0]), training.batch([0.0]),
++        ])
++        torch.testing.assert_close(training.gradients[0], torch.tensor(-math.exp(0.01) / 3))
++        torch.testing.assert_close(training.gradients[1], training.gradients[0])
++        torch.testing.assert_close(training.gradients[2], torch.tensor(-(math.exp(0.01) + 1) / 3))
++        assert training.optimizer.step_calls == 1
++        assert training.model.weight.item() != before.item()
++        assert training.states == [None]
++        assert training.filter_states[0] is not None
++        assert training.args._ppo_token_filter_state is None
++        assert training.args._ppo_early_stop_state is None
++        assert metrics['early_stop'] == metrics['optimizer_step_skipped'] == 0
++        assert metrics['token_filter/action_tokens'] == 3
++        assert metrics['token_filter/kept_tokens'] == 2
++        assert metrics['token_filter/masked_tokens'] == 1
++        assert training.policy_loss.call_count == 2
++        training.scheduler.step.assert_called_once_with(increment=3)
++
++    def test_variable_packs_keep_original_episode_and_global_denominators(self):
++        training = _TokenTraining(self)
++        batches = [
++            training.batch([0.0, 0.5], lengths=[2]),
++            training.batch([0.0, 0.0, -0.5, 0.0], lengths=[1, 3]),
++        ]
++        metrics, _ = training.run_batches(batches)
++        # Three episodes contribute 1/2, 1, and 2/3 rather than each being
++        # renormalized to one after filtering. The original global batch is 3.
++        expected = -(1 / 2 + 1 + 2 / 3) / 3
++        torch.testing.assert_close(training.gradients[-1], torch.tensor(expected))
++        assert metrics['token_filter/action_tokens'] == 6
++        assert metrics['token_filter/kept_tokens'] == 4
++        assert metrics['token_filter/masked_tokens'] == 2
++        assert training.optimizer.step_calls == 1
++        training.scheduler.step.assert_called_once_with(increment=3)
++
++    def test_mask_is_applied_to_policy_entropy_and_reference_kl(self):
++        training = _TokenTraining(self, entropy_coef=0.3, use_kl_loss=True, kl_loss_coef=0.2)
++        training.ns['get_log_probs_and_entropy'] = lambda logits, **kwargs: (
++            None, {'log_probs': [logits.flatten()], 'entropy': [2 * logits.flatten()]}
++        )
++        training.ns['compute_approx_kl'] = lambda new, reference, **kwargs: (new - reference).square()
++        batch = training.batch([0.0, 1.0])
++        batch['ref_log_probs'] = [batch['log_probs'][0] - 0.5]
++        training.args._ppo_token_filter_state = guard.PPOTokenFilterState()
++        logits = torch.tensor([-0.5, -0.5], requires_grad=True)
++        reducer = training.ns['get_sum_of_sample_mean'](
++            batch['total_lengths'], batch['response_lengths'], batch['loss_masks'],
++            batch['rollout_mask_sums'], False,
++        )
++        loss, _ = training.ns['policy_loss_function'](training.args, batch, logits, reducer)
++        loss.backward()
++        # Retained token: policy -1/2, entropy -.3, KL +.1. Rejected token: zero.
++        torch.testing.assert_close(logits.grad, torch.tensor([-0.7, 0.0]))
++
++    def test_all_filtered_window_preserves_initialized_adam_state(self):
++        training = _TokenTraining(self)
++        training.model.weight.grad = torch.tensor(0.25)
++        training.optimizer.step()
++        training.optimizer.zero_grad()
++        weight = training.model.weight.detach().clone()
++        adam = copy.deepcopy(training.optimizer.inner.state_dict())
++        steps = training.optimizer.step_calls
++        metrics, _ = training.run_batches([training.batch([1.0]), training.batch([-1.0, 1.0])])
++        assert training.optimizer.step_calls == steps
++        torch.testing.assert_close(training.model.weight, weight, rtol=0, atol=0)
++        _assert_same_state(training.optimizer.inner.state_dict(), adam)
++        assert metrics['early_stop'] == 0
++        assert metrics['optimizer_step_skipped'] == 1
++        assert metrics['token_filter/kept_tokens'] == 0
++        assert training.model.weight.grad is None
++        training.scheduler.step.assert_not_called()
++
++    def test_nonfinite_action_tokens_still_reject_whole_update(self):
++        training = _TokenTraining(self)
++        before = training.model.weight.detach().clone()
++        metrics, _ = training.run_batches([training.batch([0.0]), training.batch([math.nan])])
++        assert training.optimizer.step_calls == 0
++        torch.testing.assert_close(training.model.weight, before, rtol=0, atol=0)
++        assert metrics['optimizer_step_skipped'] == 1
++        assert metrics['token_filter/nonfinite_tokens'] == 1
++
++    def test_non_action_nan_logits_cannot_contaminate_a_retained_softmax_backward(self):
++        training = _TokenTraining(self)
++
++        def decode(logits, **kwargs):
++            selected = logits.reshape(2, 3).log_softmax(dim=-1)[:, 0]
++            return None, {'log_probs': [selected], 'entropy': [torch.zeros_like(selected)]}
++
++        training.ns['get_log_probs_and_entropy'] = decode
++        batch = training.batch([0.0, 0.0], masks=[1, 0])
++        batch['tokens'] = torch.tensor([1.0, 0.0, -1.0, math.nan, 0.0, -1.0])
++        first_logprob = torch.tensor([1.0, 0.0, -1.0]).log_softmax(dim=-1)[0]
++        batch['log_probs'] = [torch.stack((first_logprob, torch.tensor(0.0)))]
++        batch['rollout_log_probs'] = [batch['log_probs'][0].clone()]
++        initial = training.model.weight.detach().clone()
++        metrics, _ = training.run_batches([batch])
++        assert metrics['token_filter/nonfinite_tokens'] == 0
++        assert metrics['token_filter/invalid_microbatches'] == 1
++        assert metrics['optimizer_step_skipped'] == 1
++        assert training.optimizer.step_calls == 0
++        torch.testing.assert_close(training.model.weight, initial, rtol=0, atol=0)
++
++    def test_disabled_entropy_loss_does_not_backpropagate_nan_entropy(self):
++        training = _TokenTraining(self, entropy_coef=0.0)
++        training.ns['get_log_probs_and_entropy'] = lambda logits, **kwargs: (
++            None, {'log_probs': [logits.flatten()], 'entropy': [logits.flatten() * math.nan]}
++        )
++        metrics, _ = training.run_batches([training.batch([0.0])])
++        torch.testing.assert_close(training.gradients[-1], torch.tensor(-1.0))
++        assert training.optimizer.step_calls == 1
++        assert metrics['optimizer_step_skipped'] == 0
++        assert torch.isfinite(training.model.weight)
++
++    def test_nonfinite_retained_training_terms_reject_update(self):
++        for term in ['advantages', 'entropy', 'ref_log_probs']:
++            with self.subTest(term=term):
++                training = _TokenTraining(
++                    self, entropy_coef=0.1 if term == 'entropy' else 0.0,
++                    use_kl_loss=term == 'ref_log_probs',
++                )
++                batch = training.batch([0.0])
++                if term == 'entropy':
++                    training.ns['get_log_probs_and_entropy'] = lambda logits, **kwargs: (
++                        None, {'log_probs': [logits.flatten()], 'entropy': [logits.flatten() * math.nan]}
++                    )
++                else:
++                    batch[term] = [torch.tensor([math.nan])]
++                initial = training.model.weight.detach().clone()
++                metrics, _ = training.run_batches([batch])
++                assert metrics['token_filter/invalid_microbatches'] == 1
++                assert metrics['optimizer_step_skipped'] == 1
++                assert training.optimizer.step_calls == 0
++                torch.testing.assert_close(training.model.weight, initial, rtol=0, atol=0)
++
++    def test_all_kept_update_matches_unfiltered_production_path(self):
++        filtered = _TokenTraining(self, early_stop_kl=0.0)
++        ordinary = _CPUTraining(self, early_stop_kl=0.0)
++        metrics, _ = filtered.run_batches([filtered.batch([0.02]), filtered.batch([0.03])])
++        ordinary_metrics, _ = ordinary.run([0.02, 0.03])
++        torch.testing.assert_close(filtered.model.weight, ordinary.model.weight, rtol=0, atol=0)
++        _assert_same_state(filtered.optimizer.inner.state_dict(), ordinary.optimizer.inner.state_dict())
++        assert metrics['loss'] == ordinary_metrics['loss']
++        assert metrics['token_filter/masked_tokens'] == 0
++
++    def test_filter_state_is_cleared_when_pipeline_raises(self):
++        training = _TokenTraining(self)
++
++        def failing_pipeline(**kwargs):
++            assert training.args._ppo_token_filter_state is not None
++            assert training.args._ppo_early_stop_state is None
++            raise RuntimeError('pipeline failure')
++
++        training.pipeline = failing_pipeline
++        with self.assertRaisesRegex(RuntimeError, 'pipeline failure'):
++            training.run_batches([training.batch([0.0])])
++        assert training.args._ppo_token_filter_state is None
++        assert training.args._ppo_early_stop_state is None
++        assert training.optimizer.step_calls == 0
++
++    def test_critic_does_not_create_token_filter_state(self):
++        training = _TokenTraining(self, loss_type='value_loss')
++        metrics, _ = training.run_batches([training.batch([1000.0])])
++        assert training.filter_states == [None]
++        assert training.states == [None]
++        assert training.optimizer.step_calls == 1
++        assert 'token_filter/action_tokens' not in metrics
++
++    def test_missing_old_policy_logprobs_is_rejected_in_filter_mode(self):
++        training = _TokenTraining(self, early_stop_kl=0.0)
++        for missing in [None, []]:
++            with self.subTest(old_log_probs=missing):
++                batch = training.batch([0.0])
++                batch['log_probs'] = missing
++                training.args._ppo_token_filter_state = guard.PPOTokenFilterState()
++                with self.assertRaisesRegex(ValueError, 'precomputed old policy logprobs'):
++                    training.ns['policy_loss_function'](
++                        training.args, batch, torch.tensor([-0.5], requires_grad=True), torch.mean,
++                    )
++
++    def test_validation_applies_even_when_early_stop_is_disabled(self):
++        guard.validate_ppo_early_stop_args(_args(token_level_filter=True, early_stop_kl=0.0))
++        for overrides in [
++            {'advantage_estimator': 'grpo'}, {'loss_type': 'sft_loss'},
++            {'train_backend': 'fsdp'}, {'tensor_model_parallel_size': 2},
++            {'pipeline_model_parallel_size': 2}, {'context_parallel_size': 2},
++            {'recompute_loss_function': True}, {'enable_mtp_training': True},
++            {'use_tis': True}, {'get_mismatch_metrics': True}, {'use_opsm': True},
++            {'custom_pg_loss_reducer_function_path': 'custom.reducer'},
++            {'moe_aux_loss_coeff': 0.1}, {'moe_z_loss_coeff': 0.1},
++        ]:
++            with self.subTest(overrides=overrides), self.assertRaises(ValueError):
++                guard.validate_ppo_early_stop_args(
++                    _args(token_level_filter=True, early_stop_kl=0.0, **overrides)
++                )
++
++
++if __name__ == '__main__':
++    unittest.main()
+--- /dev/null
++++ b/tests/test_ppo_token_filter_dist.py
+@@ -0,0 +1,129 @@
++"""Two-rank Gloo checks of independent masks through production PPO updates."""
++
++import copy
++import os
++import tempfile
++import unittest
++from datetime import timedelta
++from pathlib import Path
++from unittest.mock import patch
++
++import torch
++import torch.distributed as dist
++import torch.multiprocessing as mp
++from torch.nn.parallel import DistributedDataParallel
++
++from slime.utils import ppo_early_stop as guard
++from test_ppo_early_stop import _Adam, _assert_same_state
++from test_ppo_token_filter import _TokenTraining
++
++NUM_GPUS = 0
++
++
++class _LiveDistributedPatches:
++    """Reuse CPU production harness while retaining real distributed calls."""
++
++    def __init__(self):
++        self.patchers = []
++
++    def _patch_attr(self, obj, name, value):
++        if obj is guard.dist and name in ('is_initialized', 'all_reduce'):
++            return
++        patcher = patch.object(obj, name, value)
++        patcher.start()
++        self.patchers.append(patcher)
++
++    def _remove_env(self, name, raising=False):
++        patcher = patch.dict(os.environ)
++        patcher.start()
++        self.patchers.append(patcher)
++        os.environ.pop(name, None)
++
++    def close(self):
++        for patcher in reversed(self.patchers):
++            patcher.stop()
++
++
++class _DDPTinyModel(DistributedDataParallel):
++    @property
++    def weight(self):
++        return self.module.weight
++
++    @property
++    def main_grad(self):
++        return self.module.main_grad
++
++    def zero_grad_buffer(self):
++        self.module.zero_grad_buffer()
++
++
++def _training(patches):
++    training = _TokenTraining(patches, early_stop_kl=1e-9)
++    training.model = _DDPTinyModel(training.model)
++    training.optimizer = _Adam(training.model)
++    training.ns['mpu'].get_data_parallel_world_size = lambda **kwargs: 2
++    training.ns['mpu'].get_data_parallel_group = lambda **kwargs: dist.group.WORLD
++    return training
++
++
++def _worker(rank, store):
++    os.environ.setdefault('GLOO_SOCKET_IFNAME', 'lo')
++    torch.set_num_threads(1)
++    dist.init_process_group(
++        'gloo', init_method=f'file://{store}', rank=rank, world_size=2,
++        timeout=timedelta(seconds=30),
++    )
++    patches = _LiveDistributedPatches()
++    try:
++        for reject_all_local in [False, True]:
++            training = _training(patches)
++            if rank == 0:
++                deltas = [[1.0], [1.0], [1.0, 1.0]] if reject_all_local else [[0.0], [1.0], [0.0, 0.0]]
++            else:
++                deltas = [[0.0, 0.0], [0.0], [0.0]]
++            batches = [training.batch(delta) for delta in deltas]
++            metrics, _ = training.run_batches(batches, global_batch_size=6)
++            expected = -0.5 if reject_all_local else -5 / 6
++            torch.testing.assert_close(training.gradients[-1], torch.tensor(expected))
++            assert training.optimizer.step_calls == 1
++            assert metrics['optimizer_step_skipped'] == metrics['early_stop'] == 0
++            assert metrics['token_filter/action_tokens'] == 8
++            assert metrics['token_filter/kept_tokens'] == (4 if reject_all_local else 7)
++            assert metrics['token_filter/masked_tokens'] == (4 if reject_all_local else 1)
++            training.scheduler.step.assert_called_once_with(increment=6)
++            parameters = [torch.zeros_like(training.model.weight) for _ in range(2)]
++            dist.all_gather(parameters, training.model.weight.detach())
++            torch.testing.assert_close(parameters[0], parameters[1], rtol=0, atol=0)
++
++        # A globally empty window must not let Adam momentum update weights.
++        training = _training(patches)
++        training.run_batches([training.batch([0.0])], global_batch_size=2)
++        training.optimizer.zero_grad()
++        initial = training.model.weight.detach().clone()
++        adam = copy.deepcopy(training.optimizer.inner.state_dict())
++        steps = training.optimizer.step_calls
++        training.scheduler.step.reset_mock()
++        metrics, _ = training.run_batches([
++            training.batch([1.0]), training.batch([-1.0, 1.0]),
++        ], global_batch_size=4)
++        assert training.optimizer.step_calls == steps
++        assert metrics['optimizer_step_skipped'] == 1
++        assert metrics['early_stop'] == 0
++        assert metrics['token_filter/kept_tokens'] == 0
++        assert metrics['token_filter/action_tokens'] == 6
++        torch.testing.assert_close(training.model.weight, initial, rtol=0, atol=0)
++        _assert_same_state(training.optimizer.inner.state_dict(), adam)
++        training.scheduler.step.assert_not_called()
++    finally:
++        patches.close()
++        dist.destroy_process_group()
++
++
++class DistributedPPOTokenFilterTests(unittest.TestCase):
++    def test_rank_local_rejection_keeps_remote_gradients_and_global_update(self):
++        with tempfile.TemporaryDirectory(prefix='slime-token-filter-gloo-') as directory:
++            mp.spawn(_worker, args=(str(Path(directory) / 'store'),), nprocs=2, join=True)
++
++
++if __name__ == '__main__':
++    unittest.main()

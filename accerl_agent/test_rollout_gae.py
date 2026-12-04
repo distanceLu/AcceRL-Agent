@@ -10,7 +10,8 @@ import torch
 
 from accerl_agent import agent_textworld as agent
 from accerl_agent.rl_data import (
-    RawPPOSample, freeze_rollout_ppo_targets, textworld_ppo_boundary_is_terminal,
+    RawPPOSample, compute_batched_token_gae, freeze_rollout_ppo_targets,
+    textworld_ppo_boundary_is_terminal,
 )
 from accerl_agent.rollout_critic import (
     RolloutCriticClient, RolloutCriticWorker, all_worker_rpc,
@@ -25,15 +26,16 @@ def sample(boundary="terminated"):
     )
 
 
-def frozen(boundary="terminated"):
+def frozen(boundary="terminated", *, action_discount=False):
     return freeze_rollout_ppo_targets(
         sample(boundary), [10, 0.5, 0.8, 20, 1.2, 30, 2],
         value_version=7, gamma=0.9, gae_lambda=0.8,
+        action_discount=action_discount,
     )
 
 
-def pack(samples):
-    batch = agent._make_ppo_varlen_batch_unchecked(samples)
+def pack(samples, *, action_discount=False):
+    batch = agent._make_ppo_varlen_batch_unchecked(samples, action_discount=action_discount)
     return agent.PreparedVarlenPack(
         batch=batch, total_token_count=sum(len(s.input_ids) for s in samples),
         valid_token_count=len(batch["target_indices"]),
@@ -44,22 +46,43 @@ def pack(samples):
 
 class TargetTests(unittest.TestCase):
     def test_terminal_and_truncated_targets_match_scalar_reference(self):
-        for boundary in ("terminated", "truncated"):
-            with self.subTest(boundary=boundary):
-                result = frozen(boundary)
-                values = [0.5, 0.8, 1.2]
-                bootstrap = 0 if boundary == "terminated" else 2
-                expected = [0.0] * 3
-                running = 0
-                for index in reversed(range(3)):
-                    following = values[index + 1] if index < 2 else bootstrap
-                    delta = sample().response_rewards[index] + 0.9 * following - values[index]
-                    running = delta + 0.9 * 0.8 * running
-                    expected[index] = running
-                torch.testing.assert_close(torch.tensor(result.raw_advantages), torch.tensor(expected))
-                torch.testing.assert_close(torch.tensor(result.returns), torch.tensor(expected) + torch.tensor(values))
-                self.assertEqual(result.value_version, 7)
-                self.assertEqual(result.response_logprobs, sample().response_logprobs)
+        rewards = sample().response_rewards
+        values = [0.5, 0.8, 1.2]
+        for action_discount, discounts in ((False, [0.9] * 3), (True, [1.0, 0.9, 0.9])):
+            for boundary, bootstrap in (("terminated", 0), ("truncated", 2)):
+                with self.subTest(boundary=boundary, action_discount=action_discount):
+                    result = frozen(boundary, action_discount=action_discount)
+                    next_values = [*values[1:], bootstrap]
+                    expected = [0.0] * 3
+                    running = 0
+                    for index in reversed(range(3)):
+                        discount = discounts[index]
+                        delta = rewards[index] + discount * next_values[index] - values[index]
+                        running = delta + discount * 0.8 * running
+                        expected[index] = running
+                    torch.testing.assert_close(torch.tensor(result.raw_advantages), torch.tensor(expected))
+                    torch.testing.assert_close(torch.tensor(result.returns), torch.tensor(expected) + torch.tensor(values))
+                    self.assertEqual(result.value_version, 7)
+                    self.assertEqual(result.response_logprobs, sample().response_logprobs)
+
+    def test_action_mask_must_align_with_valid_timeline(self):
+        rewards = torch.tensor([[0.0, 1.0, 9.0]])
+        base_args = {
+            "rewards": rewards, "baseline_values": torch.zeros_like(rewards),
+            "valid_mask": torch.tensor([[True, True, False]]),
+            "terminated": torch.tensor([[False, False, False]]),
+            "truncated": torch.tensor([[False, True, False]]),
+            "bootstrap_values": torch.tensor([2.0]), "gamma": 0.9, "gae_lambda": 0.8,
+        }
+        advantages, returns, deltas = compute_batched_token_gae(
+            **base_args, action_end_mask=torch.tensor([[False, True, False]]),
+        )
+        torch.testing.assert_close(deltas, torch.tensor([[0.0, 2.8, 0.0]]))
+        torch.testing.assert_close(advantages, torch.tensor([[2.24, 2.8, 0.0]]))
+        torch.testing.assert_close(returns, advantages)
+        for invalid_mask in ([[True, True]], [[False, True, True]], [[True, False, False]]):
+            with self.subTest(action_end_mask=invalid_mask), self.assertRaises(ValueError):
+                compute_batched_token_gae(**base_args, action_end_mask=torch.tensor(invalid_mask))
 
     def test_boundary_semantics_unchanged(self):
         for reason in ("won", "lost", "step_limit", "history_limit"):
@@ -96,6 +119,13 @@ class TargetTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "mix"):
             pack([sample(), frozen()])
 
+    def test_packed_action_ends_align_with_generated_tokens(self):
+        examples = [sample(), sample("truncated")]
+        batch = pack(examples, action_discount=True).batch
+        self.assertEqual(batch["response_action_ends"].dtype, torch.bool)
+        self.assertEqual(batch["response_action_ends"].tolist(), [False, True, True] * 2)
+        self.assertNotIn("response_action_ends", pack(examples).batch)
+
     def test_cli_switch_selects_joint_ablation_and_keeps_default(self):
         base = ["test", "--model-path", "/tmp/model", "--tw-game-dir", "/tmp/games", "--train-token-budget", "8192", "--ppo-advantage-normalization", "ema_zscore"]
         with mock.patch("sys.argv", base):
@@ -104,7 +134,53 @@ class TargetTests(unittest.TestCase):
         with mock.patch("sys.argv", base + ["--ppo-gae-mode", "rollout"]):
             args = agent.parse_args()
         self.assertEqual(args.ppo_advantage_normalization, "optimizer_window")
-        self.assertGreater(args.vllm_max_model_len, args.tw_history_token_window)
+        self.assertEqual(args.vllm_max_model_len, args.tw_history_token_window)
+
+    def test_cli_window_advantage_selects_trainer_side_exact_normalization(self):
+        argv = [
+            "test", "--model-path", "/tmp/model", "--tw-game-dir", "/tmp/games",
+            "--train-token-budget", "8192", "--rl-algorithm", "ppo",
+            "--ppo-advantage-normalization", "ema_zscore", "--window-advantage",
+        ]
+        with mock.patch("sys.argv", argv):
+            args = agent.parse_args()
+        self.assertEqual(args.ppo_gae_mode, "jit")
+        self.assertEqual(args.ppo_advantage_normalization, "optimizer_window")
+
+    def test_episode_freezes_sampled_values_and_excludes_aborted_actions(self):
+        worker = agent.TextWorldRolloutWorkerActor.__new__(agent.TextWorldRolloutWorkerActor)
+        worker.worker_id = 0
+        worker.args = SimpleNamespace(
+            rl_algorithm="ppo", ppo_gae_mode="rollout", tw_history_token_window=64,
+            gae_gamma=0.9, gae_lambda=0.8,
+        )
+        episode = agent.TextWorldTrajectoryState(
+            env=None, obs="", infos={}, latest_score=3.0, termination_reason="won",
+            transcript_ids=[0, 1, 2, 3, 4, 5, 6, 7],
+        )
+        for prompt, tokens, values, versions, stop, reward in (
+            ([0, 1], [2, 3], [0.5, 0.8], [4, 5], "stop", 1.0),
+            ([0, 1, 2, 3, 4], [5], None, None, "abort", 0.0),
+            ([0, 1, 2, 3, 4, 5, 6], [7], [1.2], [6], "stop", 2.0),
+        ):
+            episode.step_records.append(agent.TextWorldStepRecord(
+                training_result=agent.InferenceResult(
+                    tokens, [-0.2] * len(tokens), [2] * len(tokens), stop, values, versions,
+                ),
+                prompt_ids=prompt,
+                reward=reward,
+            ))
+        result = worker._build_textworld_episode_rl_sample(episode)
+        self.assertEqual(result.response_spans, ((2, 4), (7, 8)))
+        self.assertEqual(result.response_rewards, (0.0, 1.0, 2.0))
+        self.assertEqual(result.value_version, 6)
+        torch.testing.assert_close(torch.tensor(result.raw_advantages), torch.tensor(frozen().raw_advantages))
+        torch.testing.assert_close(torch.tensor(result.returns), torch.tensor(frozen().returns))
+
+        episode.termination_reason = "environment_done_without_terminal_signal"
+        with mock.patch("builtins.print") as log:
+            self.assertIsNone(worker._build_textworld_episode_rl_sample(episode))
+        self.assertIn("requires a bootstrap value", log.call_args.args[0])
 
 
 class TrainerTests(unittest.TestCase):
@@ -116,6 +192,7 @@ class TrainerTests(unittest.TestCase):
         worker.loss_pg = None
         worker.research = None
         worker.optimizer_step = 0
+        worker.published_optimizer_steps = {}
         worker.train_micro_step = 0
         worker._ppo_forward_buffers_validated = True
         worker.ppo_adv_ema_mean = 0.25
@@ -154,6 +231,36 @@ class TrainerTests(unittest.TestCase):
         worker._finalize_optimizer_step = step
         worker._reduce_ep_dispatch_metrics = lambda: {}
         return worker
+
+    def test_jit_and_rollout_use_the_same_action_clock(self):
+        worker = self.worker("jit")
+        worker.args.pbrs_reward = True
+        worker.value_head = lambda hidden: worker.value.expand(len(hidden))
+        truncated = replace(
+            sample("truncated"), response_spans=((1, 2), (3, 6)),
+            response_logprobs=(-0.2,) * 4, response_rewards=(1.0, 0.0, 0.0, 2.0),
+        )
+        examples = [sample(), truncated]
+        batch = worker._collate_prepared_rl_samples(examples, move_to_device=False)
+        selected_hidden = torch.zeros(1, batch["selected_positions"].numel(), 1)
+        view = worker._ppo_value_view(batch, selected_hidden)
+        self.assertIsNotNone(view.action_end_mask)
+        raw_advantages, returns = worker._compute_ppo_raw_targets_unchecked(view)
+        frozen_examples = [
+            freeze_rollout_ppo_targets(
+                example, [worker.value.item()] * len(example.input_ids),
+                value_version=7, gamma=0.9, gae_lambda=0.8, action_discount=True,
+            )
+            for example in examples
+        ]
+        torch.testing.assert_close(
+            raw_advantages,
+            torch.tensor([value for example in frozen_examples for value in example.raw_advantages]),
+        )
+        torch.testing.assert_close(
+            returns,
+            torch.tensor([value for example in frozen_examples for value in example.returns]),
+        )
 
     def test_global_moments_weight_tokens_across_packs_and_ranks(self):
         worker = self.worker()
@@ -224,76 +331,110 @@ class WorkerTests(unittest.TestCase):
             input_batch=SimpleNamespace(req_ids=["normal", "accerl_value_test:-random"],
                                         num_computed_tokens_cpu=[0, 0], num_prompt_tokens=[1, 3]),
             query_start_loc=SimpleNamespace(np=[0, 1, 3]),
+            discard_request_mask=SimpleNamespace(np=[False, True]),
         )
         worker = RolloutCriticWorker(runner)
         worker.load({"weight": [[1, 2]], "bias": [0.5]}, 4)
-        worker.capture(torch.tensor([[99., 99.], [1., 2.], [3., 4.]]))
-        with self.assertRaisesRegex(RuntimeError, "unconsumed"):
-            worker.load({"weight": [[0, 0]], "bias": [0]}, 5)
+        worker.capture_v1(torch.tensor([[99., 99.], [1., 2.], [3., 4.]]))
+        self.assertEqual(worker.records, {})
         runner.input_batch = SimpleNamespace(req_ids=["accerl_value_test:-random"], num_computed_tokens_cpu=[2], num_prompt_tokens=[3])
         runner.query_start_loc.np = [0, 1]
-        worker.capture(torch.tensor([[5., 6.]]))
-        self.assertEqual(worker.take("accerl_value_test"), {"version": 4, "values": [5.5, 11.5, 17.5]})
-        self.assertIsNone(worker.take("accerl_value_test"))
+        runner.discard_request_mask.np = [False]
+        worker.capture_v1(torch.tensor([[5., 6.]]))
+        # A refit can occur between tokens. Recomputed positions retain the
+        # value already captured when the token was originally sampled.
         worker.load({"weight": [[0, 0]], "bias": [2]}, 5)
+        worker.capture_v1(torch.tensor([[9., 9.]]))
+        runner.input_batch.num_computed_tokens_cpu = [3]
+        worker.capture_v1(torch.tensor([[8., 8.]]))
+        self.assertEqual(worker.records["accerl_value_test"], {0: (17.5, 4), 1: (2.0, 5)})
+
+    def test_v2_reprefill_uses_original_prompt_length_for_output_offsets(self):
+        batch = SimpleNamespace(
+            req_ids=["accerl_value_test:-random"], query_start_loc_np=[0, 1],
+            num_computed_tokens_np=[5], prefill_len_np=[6], idx_mapping_np=[0],
+            logits_indices=torch.tensor([0]), seq_lens=torch.tensor([5]),
+        )
+        runner = SimpleNamespace(
+            device="cpu", model_config=SimpleNamespace(get_hidden_size=lambda: 2),
+            vllm_config=SimpleNamespace(
+                parallel_config=SimpleNamespace(pipeline_parallel_size=1, use_ubatching=False),
+                speculative_config=None, model_config=SimpleNamespace(enforce_eager=True),
+            ),
+            execute_model=lambda: None,
+            prepare_inputs=lambda: None,
+            execute_model_state=SimpleNamespace(input_batch=batch, hidden_states=torch.tensor([[1., 2.]])),
+            req_states=SimpleNamespace(prompt_len=SimpleNamespace(np=[4])),
+        )
+        worker = RolloutCriticWorker(runner)
+        worker.load({"weight": [[1, 2]], "bias": [0.5]}, 4)
+        worker.capture_v2()
+        self.assertEqual(worker.records, {})
+        batch.seq_lens = torch.tensor([6])
+        worker.capture_v2()
+        self.assertEqual(worker.records["accerl_value_test"], {2: (5.5, 4)})
 
 
 class ClientTests(unittest.IsolatedAsyncioTestCase):
-    async def test_pause_drains_values_and_blocks_new_scoring_until_resume(self):
-        client = RolloutCriticClient(SimpleNamespace())
-        client.version = 1
-        client.resume()
-        started, finish = asyncio.Event(), asyncio.Event()
-
-        async def score_one(tokens, version):
-            started.set()
-            await finish.wait()
-            return [float(version)] * len(tokens)
-
-        client._score_one = score_one
-        first = asyncio.create_task(client.score([[1, 2]]))
-        await started.wait()
-        pause = asyncio.create_task(client.pause())
-        await asyncio.sleep(0)
-        second = asyncio.create_task(client.score([[3]]))
-        await asyncio.sleep(0)
-        self.assertFalse(pause.done())
-        self.assertFalse(second.done())
-        finish.set()
-        self.assertEqual((await first)["value_version"], 1)
-        await pause
-        self.assertFalse(second.done())
-        client.version = 2
-        client.resume()
-        self.assertEqual(await second, {"value_version": 2, "token_values": [[2.0]]})
-
-    async def test_failed_batch_drains_siblings_before_update(self):
-        client = RolloutCriticClient(SimpleNamespace())
-        client.version = 1
-        client.resume()
-        finish = asyncio.Event()
-
-        async def score_one(tokens, version):
-            if tokens == [1]:
-                raise RuntimeError("score failed")
-            await finish.wait()
-            return [2]
-
-        client._score_one = score_one
-        task = asyncio.create_task(client.score([[1], [2]]))
-        await asyncio.sleep(0)
-        await asyncio.sleep(0)
-        self.assertFalse(client.idle.is_set())
-        finish.set()
-        with self.assertRaisesRegex(RuntimeError, "score failed"):
-            await task
-        self.assertTrue(client.idle.is_set())
+    async def test_take_batches_completed_requests_and_trims_unsent_tokens(self):
+        rpc = mock.AsyncMock(return_value=[{
+            "accerl_value_first": {0: (1.0, 4), 1: (2.0, 5), 2: (99.0, 5)},
+            "accerl_value_second": {0: (3.0, 6)},
+        }])
+        client = RolloutCriticClient(SimpleNamespace(engine_core=None, collective_rpc=rpc))
+        results = await asyncio.gather(
+            client.take("accerl_value_first:", 2),
+            client.take("accerl_value_second:", 0),
+        )
+        self.assertEqual(results, [([1.0, 2.0], [4, 5]), ([], [])])
+        rpc.assert_awaited_once_with(
+            "take_rollout_values", kwargs={"keys": ["accerl_value_first", "accerl_value_second"]},
+        )
 
     async def test_rpc_collects_all_data_parallel_engines(self):
         async def utility(*args, engine):
             return [engine]
         engine = SimpleNamespace(engine_core=SimpleNamespace(core_engines=[0, 1], _call_utility_async=utility))
         self.assertEqual(await all_worker_rpc(engine, "method"), [0, 1])
+
+
+class GenerationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_generation_appends_values_from_retained_tokens_across_sync(self):
+        def output(tokens, logprobs, reason):
+            return SimpleNamespace(
+                finished=True, outputs=[SimpleNamespace(token_ids=tokens, logprobs=logprobs, finish_reason=reason)],
+            )
+
+        prefixes = []
+        request_ids = []
+
+        async def generate(prompt, sampling_params, request_id):
+            prefixes.append(prompt["prompt_token_ids"])
+            request_ids.append(request_id)
+            if len(prefixes) == 1:
+                yield output([3, 4], [-0.3, -0.4], "abort")
+                runner.version += 1
+            else:
+                yield output([5], [-0.5], "stop")
+
+        async def take(request_id, count):
+            self.assertEqual(runner._active_attempts, 1)
+            self.assertEqual(request_id, request_ids[-1])
+            return ([0.3, 0.4], [10, 10]) if count == 2 else ([0.5], [11])
+
+        runner = agent.InterruptibleGenerationRunner(
+            SimpleNamespace(generate=generate), collect_logprobs=True,
+            rollout_critic=SimpleNamespace(take=take),
+        )
+        result = await runner.generate(agent.OnlineGenerationState(0, [1, 2], 4))
+        self.assertEqual(prefixes, [[1, 2], [1, 2, 3, 4]])
+        self.assertTrue(all(key.startswith("accerl_value_") and key.endswith(":") for key in request_ids))
+        self.assertEqual(result.output_tokens, [3, 4, 5])
+        self.assertEqual(result.output_logprobs, [-0.3, -0.4, -0.5])
+        self.assertEqual(result.output_versions, [0, 0, 1])
+        self.assertEqual(result.output_values, [0.3, 0.4, 0.5])
+        self.assertEqual(result.output_value_versions, [10, 10, 11])
+        self.assertEqual(runner._active_attempts, 0)
 
 
 if __name__ == "__main__":

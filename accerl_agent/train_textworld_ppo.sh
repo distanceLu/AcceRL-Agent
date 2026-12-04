@@ -106,4 +106,13 @@ printf "\n" >> "$LOG_DIR/launch_command.sh"
 # 10-29 17:38 GRPO-GIPO
 # 11-02 09:03 PPO-GIPO
 
-# 11-04 09：41 PPO-PPO-WithoutJIT
+# 11-04 09：41 PPO-PPO-WithoutJIT --ppo-gae-mode rollout
+
+
+
+# launcher=/mnt/data/lcx4/AcceRL-Agent/accerl_agent/train_textworld_ppo_gipo.sh
+
+# bash "$launcher" --rl-algorithm ppo  --clip-mode gipo
+# bash "$launcher" --rl-algorithm ppo  --clip-mode ppo
+# bash "$launcher" --rl-algorithm grpo --clip-mode ppo  --early-stop-kl 0 --grpo-group-size 8
+# bash "$launcher" --rl-algorithm grpo --clip-mode gipo --early-stop-kl 0 --grpo-group-size 8

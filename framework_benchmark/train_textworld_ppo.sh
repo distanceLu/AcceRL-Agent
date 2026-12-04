@@ -131,3 +131,6 @@ printf '\n' >> "$LOG_DIR/launch_command.sh"
 # 11-09 10:50 ratio爆炸，moe专家合并前向不一致
 # 11-10 18:03 batch级过滤
 # 11-13 17:44 token级过滤
+# 11-20 14:09 --moe-permute-fusion
+
+# 12:03 09:27 异步

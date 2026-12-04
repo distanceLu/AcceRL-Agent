@@ -265,7 +265,7 @@ Watch these metrics first:
 | --- | --- |
 | `TextWorld/InvalidActionRate` | Checks whether the model/parser produces valid commands. |
 | `Replay/FillRatio` | Checks whether rollout keeps the trainer fed. |
-| `Replay/TrainSampleTrainerVersionLagMean` | Checks whether training samples are too stale. |
+| `Replay/TrainSampleTrainerVersionLagMean` | Sample lag in optimizer steps, averaged over committed updates in each sync segment. |
 | `Train/PolicyLoss` | Checks policy-optimization stability. |
 | `Train/PackTokenUtilization` | Checks how much of the packed token budget is used. |
 | `KL/OldNewK3TrajectoryMean` | Checks whether policy updates are too large. |

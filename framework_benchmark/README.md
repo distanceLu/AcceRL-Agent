@@ -5,6 +5,32 @@ AcceRL PPO + JIT GAE + EMA，Slime 原生独立 Actor/Critic PPO，分别使用
 FSDP/vLLM 与 Megatron/SGLang。种子 42/43/44 顺序运行，比较完整系统。
 本目录没有自动启动训练、轮询后启动或终止现有 GPU 作业的行为。
 
+## Slime 异步 TextWorld PPO
+
+```bash
+bash /mnt/data/lcx4/AcceRL-Agent/framework_benchmark/async_train_textworld_ppo.sh
+```
+
+启动脚本沿用同步版的 Qwen1.5-MoE-A2.7B-Chat、Megatron 初始权重和
+`prepared_v2/train.jsonl`。GPU 0–2 以 EP=3 交替加载独立的 Actor 和 Critic，
+GPU 3 常驻 SGLang。Actor 和 Critic 各自持有模型、优化器及 checkpoint。
+两者使用 Critic 提供的 value 和 TextWorld 动作 token 奖励计算 eager PyTorch GAE，
+每个 rollout 内归一化 advantage，无 JIT GAE 或 EMA。
+
+训练当前批次时预取下一批 TextWorld 轨迹。PPO 使用 SGLang 采样时记录的
+logprob 作为旧策略概率，每批完整生成后才允许同步权重。默认每轮同步一次，
+预取批次通常滞后一轮。保存全量 checkpoint 时暂停预取，以使数据集游标与
+Actor/Critic 权重对应。收到 SIGINT/SIGTERM 时会训练完已提交的预取批次再保存。
+可通过 `RESUME_FROM=/path/to/checkpoints` 恢复。`DRY_RUN=1` 打印启动参数。
+
+每次运行默认将 TensorBoard 写入
+`/mnt/data/lcx4/AcceRL-Agent/runs/TextWorld_Slime/<run>/tensorboard`。
+除 `textworld/train/WinRate`、`textworld/train/NormalizedScore` 以及 Actor/Critic
+损失、KL 和性能指标外，`async/` 记录等待采样、训练、等待同步及权重同步的耗时。
+`async/policy_lag_rollouts` 按训练 rollout 编号记录采样所用权重与消费该批数据时的
+训练进度差。同步版的 K2 guard 默认阈值仍为 0.01，统计基于采样 logprob，
+可用 `EARLY_STOP_KL` 调整。
+
 ## 当前可运行部分
 
 ```bash

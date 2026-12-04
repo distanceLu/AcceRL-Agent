@@ -1,0 +1,517 @@
+--- a/slime/utils/arguments.py
++++ b/slime/utils/arguments.py
+@@ -842,6 +842,14 @@
+             reset_arg(parser, "--load", type=str, default=None)
+             reset_arg(parser, "--save", type=str, default=None)
+             reset_arg(parser, "--save-interval", type=int, default=None)
++            parser.add_argument(
++                "--save-total-limit", type=int, default=None,
++                help=(
++                    "Keep only this many completed local Megatron iteration checkpoints under --save. "
++                    "Prune older directories after a successful save; 1 keeps only the latest. "
++                    "Unset keeps all checkpoints. Async saves are finalized before cleanup."
++                ),
++            )
+             reset_arg(parser, "--async-save", action="store_true")
+             reset_arg(
+                 parser,
+@@ -1646,6 +1654,9 @@
+         from slime.utils.ppo_early_stop import validate_ppo_early_stop_args
+ 
+         validate_ppo_early_stop_args(role_args)
++    from slime.utils.checkpoint_retention import validate_checkpoint_retention_args
++
++    validate_checkpoint_retention_args(role_args)
+     return role_args
+ 
+ 
+@@ -1813,6 +1824,10 @@
+     if args.save_interval is not None:
+         assert args.save is not None, "'--save' is required when save_interval is set."
+ 
++    from slime.utils.checkpoint_retention import validate_checkpoint_retention_args
++
++    validate_checkpoint_retention_args(args)
++
+     assert not (args.kl_coef != 0 and args.kl_loss_coef != 0), "Only one of kl_coef and kl_loss_coef can be set"
+ 
+     if args.advantage_estimator in ["reinforce_plus_plus", "reinforce_plus_plus_baseline"]:
+@@ -2046,3 +2061,4 @@
+     from slime.utils.ppo_early_stop import validate_ppo_early_stop_args
+ 
+     validate_ppo_early_stop_args(args)
++    validate_checkpoint_retention_args(args)
+--- /dev/null
++++ b/slime/utils/checkpoint_retention.py
+@@ -0,0 +1,64 @@
++"""Retention for completed, local Megatron checkpoint directories."""
++
++import logging
++import re
++import shutil
++from pathlib import Path
++
++logger = logging.getLogger(__name__)
++_ITERATION_DIRECTORY = re.compile(r"iter_([0-9]{7,})")
++
++
++def validate_checkpoint_retention_args(args):
++    limit = getattr(args, "save_total_limit", None)
++    if limit is None:
++        return
++    if type(limit) is not int or limit < 1:
++        raise ValueError("--save-total-limit must be a positive integer.")
++    if not getattr(args, "save", None):
++        raise ValueError("--save-total-limit requires --save.")
++    if getattr(args, "train_backend", "megatron") != "megatron":
++        raise ValueError("--save-total-limit currently requires the Megatron train backend.")
++    if getattr(args, "save_retain_interval", None) is not None:
++        raise ValueError("--save-total-limit cannot be combined with --save-retain-interval.")
++
++
++def prune_checkpoints(save_dir, keep_last, iteration):
++    """Remove older iteration directories only after the latest save commits.
++
++    The caller must finish every rank's write (including asynchronous saves)
++    before calling this on rank zero. A valid tracker and nonempty latest
++    directory are required; links, release checkpoints, future iterations,
++    and unrelated entries are never removed.
++    """
++    if type(keep_last) is not int or keep_last < 1:
++        raise ValueError("keep_last must be a positive integer.")
++    root = Path(save_dir)
++    try:
++        tracker = (root / "latest_checkpointed_iteration.txt").read_text().strip()
++        if not tracker.isdecimal() or int(tracker) != iteration:
++            logger.warning("Skipping checkpoint cleanup: latest tracker does not match iteration %s", iteration)
++            return []
++        latest = root / f"iter_{iteration:07d}"
++        if latest.is_symlink() or not latest.is_dir() or not any(latest.iterdir()):
++            logger.warning("Skipping checkpoint cleanup: latest checkpoint is missing or empty: %s", latest)
++            return []
++        older = []
++        for path in root.iterdir():
++            match = _ITERATION_DIRECTORY.fullmatch(path.name)
++            if match and int(match[1]) < iteration and not path.is_symlink() and path.is_dir():
++                older.append((int(match[1]), path))
++    except OSError:
++        logger.warning("Skipping checkpoint cleanup: cannot inspect %s", root, exc_info=True)
++        return []
++
++    older.sort(key=lambda entry: entry[0], reverse=True)
++    removed = []
++    for _, path in older[keep_last - 1:]:
++        try:
++            shutil.rmtree(path)
++            removed.append(path)
++            logger.info("Removed old checkpoint %s", path)
++        except OSError:
++            logger.warning("Could not remove old checkpoint %s", path, exc_info=True)
++    return removed
+--- a/slime/backends/megatron_utils/checkpoint.py
++++ b/slime/backends/megatron_utils/checkpoint.py
+@@ -5,10 +5,11 @@
+ 
+ # TODO: may need to copy those 2 functions and do refactoring.
+ from megatron.training.checkpointing import load_checkpoint as _load_checkpoint_megatron
+-from megatron.training.checkpointing import save_checkpoint
++from megatron.training.checkpointing import save_checkpoint as _save_checkpoint_megatron
+ from megatron.training.global_vars import get_args
+ 
+ from slime.utils import megatron_bridge_utils
++from slime.utils.checkpoint_retention import prune_checkpoints
+ 
+ try:
+     # Here we patch out the `validate_non_overlapping_shards_metadata` in both functions
+@@ -94,6 +95,35 @@
+ __all__ = ["save_checkpoint"]
+ 
+ 
++def save_checkpoint(*args, **kwargs):
++    """Save first, then prune completed local checkpoints when requested."""
++    runtime_args = get_args()
++    result = _save_checkpoint_megatron(*args, **kwargs)
++    limit = getattr(runtime_args, "save_total_limit", None)
++    if limit is None:
++        return result
++
++    if getattr(runtime_args, "async_save", False):
++        from megatron.training.async_utils import maybe_finalize_async_save
++
++        # Retention must not delete the last recoverable checkpoint while a
++        # replacement is still being written by background workers.
++        maybe_finalize_async_save(blocking=True)
++    distributed = dist.is_initialized()
++    if distributed:
++        dist.barrier()
++    if not distributed or dist.get_rank() == 0:
++        try:
++            iteration = kwargs["iteration"] if "iteration" in kwargs else args[0]
++            prune_checkpoints(runtime_args.save, keep_last=limit, iteration=iteration)
++        except Exception:
++            # Cleanup must not strand other ranks at their final barrier.
++            logger.exception("Checkpoint saved, but retention cleanup failed at %s", runtime_args.save)
++    if distributed:
++        dist.barrier()
++    return result
++
++
+ def load_checkpoint(ddp_model, optimizer, opt_param_scheduler, checkpointing_context, skip_load_to_model_and_opt):
+     # ref: how megatron `load_checkpoint` gets directory
+     args = get_args()
+--- /dev/null
++++ b/tests/test_checkpoint_retention.py
+@@ -0,0 +1,353 @@
++"""Safe temporary-directory retention and production save-wrapper ordering."""
++
++import __future__
++import argparse
++import ast
++import json
++import os
++import shutil
++import sys
++import tempfile
++import types
++import unittest
++from pathlib import Path
++from types import SimpleNamespace
++from unittest.mock import Mock, patch
++
++from slime.utils import checkpoint_retention as retention
++
++NUM_GPUS = 0
++ROOT = Path(__file__).resolve().parents[1]
++
++
++def _load_functions(relative_path, names, namespace):
++    """Run actual source bodies without loading Megatron or touching GPUs."""
++    path = ROOT / relative_path
++    tree = ast.parse(path.read_text())
++    nodes = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
++    assert {node.name for node in nodes} == set(names)
++    for node in nodes:
++        node.decorator_list = []
++    exec(
++        compile(ast.Module(body=nodes, type_ignores=[]), str(path), 'exec',
++                flags=__future__.annotations.compiler_flag),
++        namespace,
++    )
++
++
++def _checkpoint(root, iteration, *, empty=False):
++    path = root / f'iter_{iteration:07d}'
++    path.mkdir()
++    if not empty:
++        (path / 'model.pt').write_text(f'checkpoint {iteration}')
++    return path
++
++
++def _tracker(root, iteration):
++    path = root / 'latest_checkpointed_iteration.txt'
++    path.write_text(f'{iteration}\n')
++    return path
++
++
++class CheckpointRetentionTests(unittest.TestCase):
++    def test_save_numbers_are_zero_based_and_keep_latest_after_success(self):
++        with tempfile.TemporaryDirectory(prefix='slime-retention-') as directory:
++            root = Path(directory)
++            first = _checkpoint(root, 99)
++            tracker = _tracker(root, 99)
++            assert retention.prune_checkpoints(root, keep_last=1, iteration=99) == []
++            second = _checkpoint(root, 199)
++            _tracker(root, 199)
++            assert retention.prune_checkpoints(root, keep_last=1, iteration=199) == [first]
++            assert not first.exists()
++            assert (second / 'model.pt').read_text() == 'checkpoint 199'
++            assert tracker.read_text() == '199\n'
++
++    def test_keep_limit_uses_actual_iterations_and_does_not_consume_future_dirs(self):
++        with tempfile.TemporaryDirectory(prefix='slime-retention-') as directory:
++            root = Path(directory)
++            checkpoints = {iteration: _checkpoint(root, iteration) for iteration in [3, 9, 16, 20, 21]}
++            _tracker(root, 20)
++            assert retention.prune_checkpoints(root, keep_last=3, iteration=20) == [checkpoints[3]]
++            assert all(checkpoints[iteration].is_dir() for iteration in [9, 16, 20, 21])
++            assert not checkpoints[3].exists()
++
++    def test_tracker_must_confirm_the_exact_completed_iteration(self):
++        for tracker_value in [None, '', 'garbage', 'release', '98', '200']:
++            with self.subTest(tracker=tracker_value), tempfile.TemporaryDirectory(prefix='slime-retention-') as directory:
++                root = Path(directory)
++                old = _checkpoint(root, 5)
++                current = _checkpoint(root, 99)
++                if tracker_value is not None:
++                    (root / 'latest_checkpointed_iteration.txt').write_text(tracker_value)
++                with self.assertLogs('slime.utils.checkpoint_retention', level='WARNING'):
++                    assert retention.prune_checkpoints(root, keep_last=1, iteration=99) == []
++                assert old.is_dir() and current.is_dir()
++
++    def test_missing_empty_or_symlink_current_checkpoint_never_deletes_old(self):
++        for current_kind in ['missing', 'empty', 'symlink']:
++            with self.subTest(current=current_kind), tempfile.TemporaryDirectory(prefix='slime-retention-') as directory:
++                root = Path(directory)
++                old = _checkpoint(root, 5)
++                if current_kind == 'empty':
++                    _checkpoint(root, 99, empty=True)
++                elif current_kind == 'symlink':
++                    target = root / 'external-current'
++                    target.mkdir()
++                    (target / 'model.pt').write_text('external')
++                    (root / 'iter_0000099').symlink_to(target, target_is_directory=True)
++                _tracker(root, 99)
++                with self.assertLogs('slime.utils.checkpoint_retention', level='WARNING'):
++                    assert retention.prune_checkpoints(root, keep_last=1, iteration=99) == []
++                assert old.is_dir()
++
++    def test_pruning_preserves_symlinks_release_unrelated_paths_and_future_iterations(self):
++        with tempfile.TemporaryDirectory(prefix='slime-retention-') as directory:
++            root = Path(directory)
++            old = _checkpoint(root, 1)
++            current = _checkpoint(root, 99)
++            future = _checkpoint(root, 150)
++            release = root / 'release'
++            release.mkdir()
++            (release / 'model.pt').write_text('release')
++            external = root / 'unrelated'
++            external.mkdir()
++            (external / 'model.pt').write_text('external')
++            symlink = root / 'iter_0000002'
++            symlink.symlink_to(external, target_is_directory=True)
++            untouched = [root / 'iter_7', root / 'iter_0000003.tmp', root / 'iter_000000x']
++            for path in untouched:
++                path.mkdir()
++            regular_file = root / 'iter_0000004'
++            regular_file.write_text('unrelated file')
++            _tracker(root, 99)
++            assert retention.prune_checkpoints(root, keep_last=1, iteration=99) == [old]
++            assert symlink.is_symlink()
++            assert all(path.is_dir() for path in [current, future, release, external, *untouched])
++            assert (external / 'model.pt').read_text() == 'external'
++            assert regular_file.read_text() == 'unrelated file'
++
++    def test_iteration_names_longer_than_seven_digits_are_supported(self):
++        with tempfile.TemporaryDirectory(prefix='slime-retention-') as directory:
++            root = Path(directory)
++            old = _checkpoint(root, 10000000)
++            current = _checkpoint(root, 10000001)
++            _tracker(root, 10000001)
++            assert retention.prune_checkpoints(root, keep_last=1, iteration=10000001) == [old]
++            assert current.is_dir()
++
++    def test_failed_deletion_warns_and_other_old_checkpoints_are_still_pruned(self):
++        with tempfile.TemporaryDirectory(prefix='slime-retention-') as directory:
++            root = Path(directory)
++            failing = _checkpoint(root, 1)
++            removable = _checkpoint(root, 2)
++            current = _checkpoint(root, 3)
++            _tracker(root, 3)
++            real_rmtree = shutil.rmtree
++
++            def rmtree(path):
++                if Path(path) == failing:
++                    raise PermissionError('test deletion failure')
++                return real_rmtree(path)
++
++            with patch.object(retention.shutil, 'rmtree', side_effect=rmtree), self.assertLogs(level='WARNING') as warnings:
++                removed = retention.prune_checkpoints(root, keep_last=1, iteration=3)
++            assert removed == [removable]
++            assert failing.is_dir() and current.is_dir()
++            assert not removable.exists()
++            assert any('test deletion failure' in entry for entry in warnings.output)
++
++    def test_default_validation_is_a_noop_and_opt_in_is_strict(self):
++        retention.validate_checkpoint_retention_args(SimpleNamespace())
++        retention.validate_checkpoint_retention_args(SimpleNamespace(save_total_limit=None))
++        retention.validate_checkpoint_retention_args(
++            SimpleNamespace(save_total_limit=1, save='/unused', train_backend='megatron', save_retain_interval=None)
++        )
++        for limit in [0, -1, 1.5, '1', True]:
++            with self.subTest(limit=limit), self.assertRaises(ValueError):
++                retention.validate_checkpoint_retention_args(
++                    SimpleNamespace(save_total_limit=limit, save='/unused', train_backend='megatron')
++                )
++        for overrides in [{'save': None}, {'save': ''}, {'train_backend': 'fsdp'}, {'save_retain_interval': 100}]:
++            args = dict(save_total_limit=1, save='/unused', train_backend='megatron', save_retain_interval=None)
++            args.update(overrides)
++            with self.subTest(overrides=overrides), self.assertRaises(ValueError):
++                retention.validate_checkpoint_retention_args(SimpleNamespace(**args))
++
++    def test_invalid_keep_limit_cannot_remove_any_checkpoint(self):
++        with tempfile.TemporaryDirectory(prefix='slime-retention-') as directory:
++            root = Path(directory)
++            old = _checkpoint(root, 99)
++            current = _checkpoint(root, 199)
++            _tracker(root, 199)
++            for limit in [0, -1, 1.5, '1', True]:
++                with self.subTest(limit=limit), self.assertRaises(ValueError):
++                    retention.prune_checkpoints(root, keep_last=limit, iteration=199)
++                assert old.is_dir() and current.is_dir()
++
++    def test_real_argument_provider_parses_retention_without_changing_default(self):
++        namespace = {'argparse': argparse, 'json': json, 'os': os}
++        _load_functions('slime/utils/arguments.py', ['reset_arg', 'get_slime_extra_args_provider'], namespace)
++        parser = namespace['get_slime_extra_args_provider']()(argparse.ArgumentParser())
++        assert parser.parse_args(['--rollout-batch-size', '192']).save_total_limit is None
++        args = parser.parse_args(['--rollout-batch-size', '192', '--save-total-limit', '1'])
++        assert args.save_total_limit == 1
++
++
++class CheckpointSaveWrapperTests(unittest.TestCase):
++    def wrapper(self, *, limit=1, async_save=False, rank=0, distributed=True):
++        events = []
++        result = object()
++        runtime_args = SimpleNamespace(save='/unused/checkpoints', save_total_limit=limit, async_save=async_save)
++
++        def saved(*args, **kwargs):
++            events.append('save')
++            return result
++
++        original = Mock(side_effect=saved)
++        prune = Mock(side_effect=lambda *args, **kwargs: events.append('prune'))
++        dist = SimpleNamespace(
++            is_initialized=Mock(return_value=distributed),
++            get_rank=Mock(return_value=rank),
++            barrier=Mock(side_effect=lambda: events.append('barrier')),
++        )
++        logger = Mock()
++        namespace = dict(
++            _save_checkpoint_megatron=original, get_args=lambda: runtime_args,
++            dist=dist, prune_checkpoints=prune, logger=logger,
++        )
++        _load_functions('slime/backends/megatron_utils/checkpoint.py', ['save_checkpoint'], namespace)
++        finalize = Mock(side_effect=lambda **kwargs: events.append('finalize'))
++        package = types.ModuleType('megatron')
++        package.__path__ = []
++        training = types.ModuleType('megatron.training')
++        training.__path__ = []
++        async_utils = types.ModuleType('megatron.training.async_utils')
++        async_utils.maybe_finalize_async_save = finalize
++        patcher = patch.dict(sys.modules, {
++            'megatron': package, 'megatron.training': training,
++            'megatron.training.async_utils': async_utils,
++        })
++        patcher.start()
++        self.addCleanup(patcher.stop)
++        return SimpleNamespace(
++            save=namespace['save_checkpoint'], events=events, result=result,
++            args=runtime_args, original=original, prune=prune, dist=dist,
++            finalize=finalize, logger=logger,
++        )
++
++    def test_default_keeps_original_save_return_and_has_no_extra_collectives(self):
++        wrapper = self.wrapper(limit=None, async_save=True)
++        model, optimizer = object(), object()
++        result = wrapper.save(99, model, optimizer, checkpointing_context={'key': 'value'})
++        assert result is wrapper.result
++        wrapper.original.assert_called_once_with(99, model, optimizer, checkpointing_context={'key': 'value'})
++        assert wrapper.events == ['save']
++        wrapper.prune.assert_not_called()
++        wrapper.finalize.assert_not_called()
++        wrapper.dist.is_initialized.assert_not_called()
++        wrapper.dist.barrier.assert_not_called()
++
++    def test_rank_zero_waits_for_all_saves_then_prunes_then_releases_other_ranks(self):
++        for keyword in [False, True]:
++            with self.subTest(keyword_iteration=keyword):
++                wrapper = self.wrapper(limit=2)
++                result = wrapper.save(iteration=199) if keyword else wrapper.save(199)
++                assert result is wrapper.result
++                assert wrapper.events == ['save', 'barrier', 'prune', 'barrier']
++                wrapper.prune.assert_called_once_with('/unused/checkpoints', keep_last=2, iteration=199)
++                wrapper.finalize.assert_not_called()
++
++    def test_async_write_must_finalize_blocking_before_any_cleanup(self):
++        wrapper = self.wrapper(async_save=True)
++        assert wrapper.save(99) is wrapper.result
++        assert wrapper.events == ['save', 'finalize', 'barrier', 'prune', 'barrier']
++        wrapper.finalize.assert_called_once_with(blocking=True)
++        wrapper.prune.assert_called_once_with('/unused/checkpoints', keep_last=1, iteration=99)
++
++    def test_nonzero_rank_waits_but_never_deletes(self):
++        wrapper = self.wrapper(rank=2, async_save=True)
++        wrapper.save(199)
++        assert wrapper.events == ['save', 'finalize', 'barrier', 'barrier']
++        wrapper.finalize.assert_called_once_with(blocking=True)
++        wrapper.prune.assert_not_called()
++
++    def test_single_process_save_cleans_up_without_distributed_calls(self):
++        wrapper = self.wrapper(distributed=False)
++        wrapper.save(iteration=13)
++        assert wrapper.events == ['save', 'prune']
++        wrapper.prune.assert_called_once_with('/unused/checkpoints', keep_last=1, iteration=13)
++        wrapper.dist.barrier.assert_not_called()
++        wrapper.dist.get_rank.assert_not_called()
++
++    def test_failed_save_never_prunes_the_previous_checkpoint(self):
++        wrapper = self.wrapper(async_save=True)
++
++        def failing_save(*args, **kwargs):
++            wrapper.events.append('save')
++            raise OSError('checkpoint write failed')
++
++        wrapper.original.side_effect = failing_save
++        with self.assertRaisesRegex(OSError, 'checkpoint write failed'):
++            wrapper.save(199)
++        assert wrapper.events == ['save']
++        wrapper.finalize.assert_not_called()
++        wrapper.prune.assert_not_called()
++        wrapper.dist.barrier.assert_not_called()
++
++    def test_failed_async_finalization_never_prunes(self):
++        wrapper = self.wrapper(async_save=True)
++        wrapper.finalize.side_effect = OSError('background write failed')
++        with self.assertRaisesRegex(OSError, 'background write failed'):
++            wrapper.save(199)
++        wrapper.finalize.assert_called_once_with(blocking=True)
++        wrapper.prune.assert_not_called()
++        wrapper.dist.barrier.assert_not_called()
++
++    def test_cleanup_error_still_releases_other_ranks(self):
++        wrapper = self.wrapper()
++
++        def failing_prune(*args, **kwargs):
++            wrapper.events.append('prune')
++            raise RuntimeError('unexpected cleanup failure')
++
++        wrapper.prune.side_effect = failing_prune
++        assert wrapper.save(199) is wrapper.result
++        assert wrapper.events == ['save', 'barrier', 'prune', 'barrier']
++        wrapper.logger.exception.assert_called_once()
++
++    def test_async_commit_and_retention_are_ordered_on_a_real_temporary_directory(self):
++        with tempfile.TemporaryDirectory(prefix='slime-retention-wrapper-') as directory:
++            root = Path(directory)
++            old = _checkpoint(root, 99)
++            _tracker(root, 99)
++            wrapper = self.wrapper(async_save=True)
++            wrapper.args.save = str(root)
++
++            def start_save(*args, **kwargs):
++                wrapper.events.append('save')
++                assert old.is_dir()
++                _checkpoint(root, 199, empty=True)
++                return wrapper.result
++
++            def finish_save(*, blocking):
++                wrapper.events.append('finalize')
++                assert blocking and old.is_dir()
++                (root / 'iter_0000199/model.pt').write_text('completed')
++                _tracker(root, 199)
++
++            def prune(save_dir, **kwargs):
++                wrapper.events.append('prune')
++                return retention.prune_checkpoints(save_dir, **kwargs)
++
++            wrapper.original.side_effect = start_save
++            wrapper.finalize.side_effect = finish_save
++            wrapper.prune.side_effect = prune
++            assert wrapper.save(199) is wrapper.result
++            assert wrapper.events == ['save', 'finalize', 'barrier', 'prune', 'barrier']
++            assert not old.exists()
++            assert (root / 'iter_0000199/model.pt').read_text() == 'completed'
++
++
++if __name__ == '__main__':
++    unittest.main()

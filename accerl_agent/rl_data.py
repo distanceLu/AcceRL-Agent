@@ -70,7 +70,7 @@ class RawPPOSample:
     # These targets remain unchanged when the sample is replayed.
     raw_advantages: Tuple[float, ...] | None = None
     returns: Tuple[float, ...] | None = None
-    # Optimizer step of the synchronized backbone + Value Head snapshot.
+    # Latest critic optimizer step among the values used for these targets.
     value_version: int | None = None
 
     def __post_init__(self) -> None:
@@ -298,8 +298,9 @@ def compute_batched_token_gae(
     *,
     gamma: float,
     gae_lambda: float,
+    action_end_mask: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Checked public API for detached batched token GAE."""
+    """Compute detached token GAE with optional action-boundary discounting."""
     dense_tensors = {
         "rewards": rewards,
         "baseline_values": baseline_values,
@@ -344,6 +345,15 @@ def compute_batched_token_gae(
     final_indices = valid_counts - 1
     if not boundary[row_indices, final_indices].all():
         raise ValueError("Each episode boundary must be on its final token.")
+    if action_end_mask is not None:
+        if action_end_mask.shape != rewards.shape:
+            raise ValueError("action_end_mask must have the same shape as rewards.")
+        if action_end_mask.dtype != torch.bool or action_end_mask.device != valid.device:
+            raise ValueError("action_end_mask must be boolean and on the valid_mask device.")
+        if action_end_mask.logical_and(~valid).any():
+            raise ValueError("Action boundaries must be valid response tokens.")
+        if not action_end_mask[row_indices, final_indices].all():
+            raise ValueError("Each episode's final token must end an action.")
 
     return _compute_batched_token_gae_unchecked(
         rewards=rewards,
@@ -354,6 +364,7 @@ def compute_batched_token_gae(
         bootstrap_values=bootstrap_values,
         gamma=gamma,
         gae_lambda=gae_lambda,
+        action_end_mask=action_end_mask,
     )
 
 
@@ -367,6 +378,7 @@ def _compute_batched_token_gae_unchecked(
     *,
     gamma: float,
     gae_lambda: float,
+    action_end_mask: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """GAE kernel for trainer-validated dense episode timelines."""
 
@@ -384,18 +396,24 @@ def _compute_batched_token_gae_unchecked(
         next_values[:, :-1] = values[:, 1:]
     next_values[row_indices, final_indices] = bootstrap
 
+    discount = float(gamma)
+    trace_discount = float(gamma) * float(gae_lambda)
+    if action_end_mask is not None:
+        discount = torch.where(action_end_mask, values.new_full((), discount), 1.0)
+        trace_discount = torch.where(
+            action_end_mask, values.new_full((), trace_discount), float(gae_lambda)
+        )
     bootstrap_mask = (~terminal).to(torch.float32)
     # 计算 TD delta: δ_t = r_t + γ * V(s_{t+1}) - V(s_t)
     deltas = (
         rewards_float
-        + float(gamma) * bootstrap_mask * next_values
+        + discount * bootstrap_mask * next_values
         - values
     )
     # 仅在有效 token 上计算 GAE padding位置清零
     deltas = torch.where(valid, deltas, torch.zeros_like(deltas))
     trace_coefficients = (
-        float(gamma)
-        * float(gae_lambda)
+        trace_discount
         * (~(terminal | truncation)).to(torch.float32)
         * valid.to(torch.float32)
     )
@@ -424,6 +442,7 @@ def freeze_rollout_ppo_targets(
     value_version: int,
     gamma: float,
     gae_lambda: float,
+    action_discount: bool = False,
 ) -> RawPPOSample:
     """Freeze GAE from one completed transcript and one critic snapshot.
 
@@ -443,21 +462,65 @@ def freeze_rollout_ppo_targets(
         for start, end in sample.response_spans
         for position in range(start, end)
     ]
-    baseline = values[prediction_indices].unsqueeze(0)
+    return freeze_rollout_ppo_response_targets(
+        sample,
+        values[prediction_indices].tolist(),
+        value_version=value_version,
+        gamma=gamma,
+        gae_lambda=gae_lambda,
+        bootstrap_value=(
+            None if sample.boundary_kind == "terminated" else values[-1].item()
+        ),
+        action_discount=action_discount,
+    )
+
+
+def freeze_rollout_ppo_response_targets(
+    sample: RawPPOSample,
+    response_values: List[float],
+    *,
+    value_version: int,
+    gamma: float,
+    gae_lambda: float,
+    bootstrap_value: float | None = None,
+    action_discount: bool = False,
+) -> RawPPOSample:
+    """Freeze GAE from the value that accompanied each response token's logits."""
+    if sample.raw_advantages is not None:
+        raise ValueError("Rollout PPO targets are already frozen.")
+    if len(response_values) != len(sample.response_rewards):
+        raise ValueError("Rollout critic values must align with response tokens.")
+    baseline = torch.tensor([response_values], dtype=torch.float32)
+    if not torch.isfinite(baseline).all():
+        raise ValueError("Rollout critic values must be finite.")
+    terminal = sample.boundary_kind == "terminated"
+    if not terminal and bootstrap_value is None:
+        raise ValueError("Truncated rollout PPO targets require a bootstrap value.")
+    bootstrap = baseline.new_tensor([0.0 if terminal else bootstrap_value])
+    if not torch.isfinite(bootstrap).all():
+        raise ValueError("Rollout critic bootstrap value must be finite.")
     valid = torch.ones_like(baseline, dtype=torch.bool)
     terminated = torch.zeros_like(valid)
     truncated = torch.zeros_like(valid)
-    terminal = sample.boundary_kind == "terminated"
     (terminated if terminal else truncated)[0, -1] = True
+    action_end_mask = None
+    if action_discount:
+        action_ends = [
+            position == end - 1
+            for start, end in sample.response_spans
+            for position in range(start, end)
+        ]
+        action_end_mask = torch.tensor([action_ends], dtype=torch.bool)
     advantages, returns, _ = compute_batched_token_gae(
         rewards=torch.tensor([sample.response_rewards], dtype=torch.float32),
         baseline_values=baseline,
         valid_mask=valid,
         terminated=terminated,
         truncated=truncated,
-        bootstrap_values=values.new_tensor([0.0]) if terminal else values[-1:],
+        bootstrap_values=bootstrap,
         gamma=gamma,
         gae_lambda=gae_lambda,
+        action_end_mask=action_end_mask,
     )
     return replace(
         sample,

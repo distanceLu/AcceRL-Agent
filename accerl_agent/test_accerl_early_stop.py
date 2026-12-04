@@ -253,7 +253,7 @@ class AcceRLEarlyStopTests(unittest.TestCase):
         worker = self.worker()
         worker.args.max_steps = 10
         worker.args.sync_every_optimizer_steps = 3
-        versions = []
+        optimizer_steps = []
 
         def step_stats(index):
             skipped = index == 2
@@ -285,7 +285,8 @@ class AcceRLEarlyStopTests(unittest.TestCase):
                 global_ppo_stats=stats, optimizer_step_skipped=float(skipped),
                 global_valid_token_count=token_count,
                 global_valid_trajectory_count=trajectory_count,
-                global_version_lag_sum=0, global_sample_count=trajectory_count,
+                global_version_lag_sum=index * trajectory_count,
+                global_sample_count=trajectory_count,
                 global_pack_count=trajectory_count, global_pack_token_count=2 * token_count,
                 loss_mean=0 if skipped else 1,
                 value_loss_mean=0 if skipped else 3,
@@ -293,10 +294,10 @@ class AcceRLEarlyStopTests(unittest.TestCase):
                 current_lr=0.01,
             )
 
-        def run(version):
-            index = len(versions)
+        def run(optimizer_step):
+            index = len(optimizer_steps)
             self.assertLess(index, 3, "sync segment exceeded its attempt bound")
-            versions.append(version)
+            optimizer_steps.append(optimizer_step)
             result = step_stats(index)
             if not result["optimizer_step_skipped"]:
                 worker.optimizer_step += 1
@@ -305,14 +306,13 @@ class AcceRLEarlyStopTests(unittest.TestCase):
         worker._run_ppo_optimizer_step = run
         with mock.patch.object(agent.dist, "barrier"), mock.patch.dict(os.environ, {"TW_EVENT_DIR": "/tmp/unused-k2-test-events"}, clear=True), mock.patch("framework_benchmark.events.emit") as emit, contextlib.redirect_stdout(io.StringIO()):
             result = worker.train_until_next_sync(3, trainer_version=7)
-        self.assertEqual(len(versions), 3)
-        for actual, expected in zip(versions, (7, 7 + 1 / 3, 7 + 2 / 3)):
-            self.assertAlmostEqual(actual, expected)
+        self.assertEqual(optimizer_steps, [0, 1, 2])
         self.assertEqual(result["train_windows_run"], 3)
         self.assertEqual(result["train_window_step"], 3)
         self.assertEqual(result["optimizer_steps_run"], 2)
         self.assertEqual(result["skipped_windows"], 1)
         self.assertEqual(result["segment_valid_tokens"], 112)
+        self.assertEqual(result["segment_version_lag_mean"], 0.5)
         self.assertAlmostEqual(result["segment_early_stop_fraction"], 1 / 3)
         # Only accepted data contributes to loss/value denominators:
         # 4 accepted trajectories and 12 accepted response tokens.
@@ -329,6 +329,29 @@ class AcceRLEarlyStopTests(unittest.TestCase):
         self.assertEqual([event["kind"] for event in events], ["optimizer_commit", "optimizer_commit", "optimizer_discard"])
         self.assertEqual([event["optimizer_step"] for event in events], [1, 2, 2])
         self.assertEqual([event["train_window_step"] for event in events], [1, 2, 3])
+
+    def test_sync_segment_averages_lag_in_optimizer_steps(self):
+        sample = replace(fixtures.sample(), behavior_version=0)
+        for published_at in (4, 3):
+            with self.subTest(published_at=published_at):
+                worker = self.worker(threshold=0)
+                worker.args.max_steps = 8
+                worker.args.sync_every_optimizer_steps = 4
+
+                def prepare_window(optimizer_step):
+                    behavior_version = int(optimizer_step > published_at)
+                    return [worker._make_prepared_varlen_pack(
+                        [replace(sample, behavior_version=behavior_version)], optimizer_step,
+                    )]
+
+                worker._prepare_varlen_optimizer_window = prepare_window
+                with mock.patch.object(agent.dist, "all_reduce"), mock.patch.object(agent.dist, "barrier"), mock.patch.object(agent.dist, "is_initialized", return_value=False), mock.patch.dict(os.environ, {}, clear=True), contextlib.redirect_stdout(io.StringIO()):
+                    worker.train_until_next_sync(published_at, trainer_version=0)
+                    result = worker.train_until_next_sync(4, trainer_version=1)
+
+                self.assertEqual(worker.published_optimizer_steps, {0: 0, 1: published_at})
+                self.assertEqual(result["optimizer_steps_run"], 4)
+                self.assertEqual(result["segment_version_lag_mean"], (published_at + 1 + 2 + 3) / 4)
 
 
 class AcceRLEarlyStopCLITests(unittest.TestCase):

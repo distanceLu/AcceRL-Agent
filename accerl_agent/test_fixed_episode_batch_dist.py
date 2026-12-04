@@ -36,6 +36,7 @@ def _worker(rank, store):
             worker.loss_pg = dist.group.WORLD
             worker.research = None
             worker.optimizer_step = 0
+            worker.published_optimizer_steps = {2: 2}
             samples = [_sample(rank * 64 + i, length) for i in range(64)]
             worker._sample_fixed_episode_batch = lambda: samples
             return worker

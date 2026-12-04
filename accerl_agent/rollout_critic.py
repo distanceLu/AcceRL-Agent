@@ -1,15 +1,9 @@
-"""Completed-trajectory value inference on the synchronized vLLM backbone.
-
-The runner adapter targets the vLLM version pinned in requirement.txt. It
-captures prefill hidden states, including chunked prefills, without loading
-another backbone. Unique cache salts force every scoring request to evaluate
-its entire transcript. Weight updates drain these requests before refitting.
-"""
+"""Capture PPO rollout values from the hidden states used for vLLM sampling."""
 from __future__ import annotations
 
 import asyncio
 import functools
-import uuid
+import math
 
 import torch
 
@@ -17,6 +11,7 @@ from accerl_agent.ppo_value import TokenValueHead
 
 
 VALUE_REQUEST_PREFIX = "accerl_value_"
+TokenValue = tuple[float, int]
 
 
 class RolloutCriticWorker:
@@ -43,8 +38,7 @@ class RolloutCriticWorker:
         self.runner = runner
         self.head = None
         self.version = None
-        self.records = {}
-        self._runner_api = "v1" if is_v1 else "v2"
+        self.records: dict[str, dict[int, TokenValue]] = {}
         if is_v1:
             original = runner._model_forward
 
@@ -67,8 +61,6 @@ class RolloutCriticWorker:
             runner.execute_model = execute_with_values
 
     def load(self, state, version):
-        if self.records:
-            raise RuntimeError("Cannot replace critic weights with unconsumed value requests.")
         if type(version) is not int or version < 0:
             raise ValueError("Critic snapshot version must be a non-negative optimizer step.")
         tensors = {
@@ -85,30 +77,22 @@ class RolloutCriticWorker:
         self.version = version
         return version
 
-    @torch.no_grad()
     def capture_v1(self, hidden):
         batch = self.runner.input_batch
+        query_start = self.runner.query_start_loc.np
+        discard = self.runner.discard_request_mask.np
+        positions = []
         for index, request_id in enumerate(batch.req_ids):
-            if not request_id.startswith(VALUE_REQUEST_PREFIX):
+            if not request_id.startswith(VALUE_REQUEST_PREFIX) or discard[index]:
                 continue
-            if self.head is None or not isinstance(hidden, torch.Tensor) or hidden.ndim != 2:
-                raise RuntimeError("Rollout critic did not receive final token hidden states.")
-            # vLLM appends a random suffix to external IDs; ':' is our delimiter.
-            key = request_id.split(":", 1)[0]
-            first = int(batch.num_computed_tokens_cpu[index])
-            prompt_length = int(batch.num_prompt_tokens[index])
-            offset = int(self.runner.query_start_loc.np[index])
-            end = int(self.runner.query_start_loc.np[index + 1])
-            count = min(end - offset, prompt_length - first)
-            if count <= 0:
-                continue
-            record = self.records.setdefault(
-                key, {"version": self.version, "values": [None] * prompt_length}
+            query_end = int(query_start[index + 1])
+            sequence_length = (
+                int(batch.num_computed_tokens_cpu[index])
+                + query_end - int(query_start[index])
             )
-            if record["version"] != self.version or len(record["values"]) != prompt_length:
-                raise RuntimeError("A value request crossed critic snapshots or changed length.")
-            values = self.head(hidden[offset:offset + count]).float().cpu().tolist()
-            record["values"][first:first + count] = values
+            output_offset = sequence_length - int(batch.num_prompt_tokens[index])
+            positions.append((request_id, output_offset, query_end - 1))
+        self._capture(hidden, positions)
 
     @torch.no_grad()
     def capture_v2(self):
@@ -116,32 +100,77 @@ class RolloutCriticWorker:
         if state is None or state.hidden_states is None:
             return
         input_batch = state.input_batch
-        hidden = state.hidden_states
         query_start = input_batch.query_start_loc_np
+        prompt_lengths = self.runner.req_states.prompt_len.np
+        request_rows = []
+        requests = []
         for index, request_id in enumerate(input_batch.req_ids):
             if not request_id.startswith(VALUE_REQUEST_PREFIX):
                 continue
-            key = request_id.split(":", 1)[0]
-            first = int(input_batch.num_computed_tokens_np[index])
-            prompt_length = int(input_batch.prefill_len_np[index])
-            offset = int(query_start[index])
-            end = int(query_start[index + 1])
-            count = min(end - offset, prompt_length - first)
-            if count <= 0:
-                continue
-            record = self.records.setdefault(
-                key, {"version": self.version, "values": [None] * prompt_length}
+            max_sequence_length = (
+                int(input_batch.num_computed_tokens_np[index])
+                + int(query_start[index + 1]) - int(query_start[index])
             )
-            if record["version"] != self.version or len(record["values"]) != prompt_length:
-                raise RuntimeError("A value request crossed critic snapshots or changed length.")
-            values = self.head(hidden[offset:offset + count]).float().cpu().tolist()
-            record["values"][first:first + count] = values
+            prefill_length = int(input_batch.prefill_len_np[index])
+            if max_sequence_length < prefill_length:
+                continue
+            # After preemption, prefill can include already emitted tokens.
+            # Offsets are relative to the original prompt for this attempt.
+            prompt_length = int(prompt_lengths[input_batch.idx_mapping_np[index]])
+            key = request_id.split(":", 1)[0]
+            request_rows.append(index)
+            requests.append((key, prompt_length, prefill_length))
+        if not request_rows:
+            return
 
-    # Test and compatibility helper for the V1 path.
-    capture = capture_v1
+        hidden = state.hidden_states
+        self._validate_capture_state(hidden)
+        rows = torch.tensor(request_rows, dtype=torch.long, device=hidden.device)
+        # Use the same rows and actual GPU sequence lengths as the sampler.
+        # CPU lengths can be optimistic under asynchronous scheduling.
+        logits_rows = input_batch.logits_indices.index_select(0, rows)
+        values = self.head(hidden.index_select(0, logits_rows)).float()
+        lengths = input_batch.seq_lens.index_select(0, rows).double()
+        captured = torch.stack((lengths, values), dim=1).cpu().tolist()
+        for (key, prompt_length, prefill_length), (length, value) in zip(
+            requests, captured, strict=True,
+        ):
+            if length >= prefill_length:
+                output_offset = int(length) - prompt_length
+                record = self.records.setdefault(key, {})
+                record.setdefault(output_offset, (value, self.version))
 
-    def take(self, key):
-        return self.records.pop(key, None)
+    def _validate_capture_state(self, hidden) -> None:
+        if (
+            self.head is None or self.version is None
+            or not isinstance(hidden, torch.Tensor) or hidden.ndim != 2
+        ):
+            raise RuntimeError("Rollout critic did not receive initialized token hidden states.")
+
+    @torch.no_grad()
+    def _capture(self, hidden, positions: list[tuple[str, int, int]]) -> None:
+        if not positions:
+            return
+        self._validate_capture_state(hidden)
+        rows = []
+        destinations = []
+        for request_id, output_offset, hidden_row in positions:
+            if output_offset < 0 or not 0 <= hidden_row < hidden.shape[0]:
+                raise RuntimeError("Rollout value position is outside the sampling batch.")
+            # vLLM appends a random suffix to external IDs; ':' is our delimiter.
+            key = request_id.split(":", 1)[0]
+            record = self.records.setdefault(key, {})
+            # Keep the first value if vLLM recomputes an already sampled position.
+            if output_offset not in record:
+                destinations.append((record, output_offset))
+                rows.append(hidden_row)
+        if rows:
+            values = self.head(hidden[rows]).float().cpu().tolist()
+            for (record, output_offset), value in zip(destinations, values, strict=True):
+                record[output_offset] = (value, self.version)
+
+    def take(self, keys: list[str]) -> dict[str, dict[int, TokenValue]]:
+        return {key: self.records.pop(key) for key in keys if key in self.records}
 
 
 class RolloutCriticWorkerExtension:
@@ -152,8 +181,8 @@ class RolloutCriticWorkerExtension:
             self._accerl_rollout_critic = RolloutCriticWorker(self.model_runner)
         return self._accerl_rollout_critic.load(state, version)
 
-    def take_rollout_values(self, key):
-        return self._accerl_rollout_critic.take(key)
+    def take_rollout_values(self, keys):
+        return self._accerl_rollout_critic.take(keys)
 
 
 async def all_worker_rpc(engine, method, **kwargs):
@@ -174,109 +203,79 @@ async def all_worker_rpc(engine, method, **kwargs):
 
 
 class RolloutCriticClient:
-    """Admission gate shared by scoring and the actor's weight-update path."""
+    """Fetch and release recorded values in batches as generation attempts end."""
 
     def __init__(self, engine):
         self.engine = engine
-        self.version = None
-        self.admission = asyncio.Event()
-        self.idle = asyncio.Event()
-        self.idle.set()
-        self.active = 0
-        self.closed = False
-
-    async def pause(self):
-        self.admission.clear()
-        # Drain while the engine is still running. Aborting prefills here
-        # would leave partial value vectors or deadlock the update barrier.
-        await self.idle.wait()
+        self._pending: list[
+            tuple[str, int, asyncio.Future[tuple[list[float], list[int]]]]
+        ] = []
+        self._collector: asyncio.Task[None] | None = None
 
     async def load(self, state, version):
-        if self.admission.is_set() or self.active:
-            raise RuntimeError("Pause and drain rollout values before updating critic weights.")
         versions = await all_worker_rpc(
             self.engine, "load_rollout_critic", state=state, version=version
         )
         if not versions or any(item != version for item in versions):
             raise RuntimeError("vLLM workers did not acknowledge the same critic snapshot.")
-        self.version = version
 
-    def resume(self):
-        if self.version is None:
-            raise RuntimeError("Cannot score trajectories before the first critic weight sync.")
-        self.admission.set()
+    async def take(self, request_id: str, token_count: int) -> tuple[list[float], list[int]]:
+        if not request_id.startswith(VALUE_REQUEST_PREFIX) or not request_id.endswith(":"):
+            raise ValueError("Rollout values require a tracked generation request ID.")
+        if token_count < 0:
+            raise ValueError("Rollout value token count cannot be negative.")
+        future = asyncio.get_running_loop().create_future()
+        self._pending.append((request_id[:-1], token_count, future))
+        if self._collector is None:
+            self._collector = asyncio.create_task(self._collect())
+        return await future
 
-    def close(self):
-        self.closed = True
-        self.admission.set()  # Wake callers waiting for a now impossible sync.
-
-    async def score(self, transcripts):
-        while not self.admission.is_set():
-            await self.admission.wait()
-        if self.closed:
-            raise RuntimeError("Rollout critic is closed.")
-        # No await between checking admission and incrementing active: pause
-        # either sees this batch or prevents it from entering.
-        version = self.version
-        self.active += 1
-        self.idle.clear()
+    async def _collect(self) -> None:
+        pending = []
         try:
-            results = await asyncio.gather(
-                *(self._score_one(tokens, version) for tokens in transcripts),
-                return_exceptions=True,
-            )
-            for result in results:
-                if isinstance(result, BaseException):
-                    raise result
-            return {"value_version": version, "token_values": results}
+            while self._pending:
+                pending, self._pending = self._pending, []
+                keys = list(dict.fromkeys(key for key, _, _ in pending))
+                try:
+                    # Consume records even when the frontend waiter was canceled.
+                    workers = await all_worker_rpc(self.engine, "take_rollout_values", keys=keys)
+                except Exception as exc:
+                    for _, _, future in pending:
+                        if not future.done():
+                            future.set_exception(exc)
+                    continue
+                for key, token_count, future in pending:
+                    if future.done():
+                        continue
+                    try:
+                        future.set_result(self._align_values(workers, key, token_count))
+                    except Exception as exc:
+                        future.set_exception(exc)
+        except asyncio.CancelledError:
+            for _, _, future in (*pending, *self._pending):
+                future.cancel()
+            self._pending.clear()
+            raise
         finally:
-            self.active -= 1
-            if self.active == 0:
-                self.idle.set()
+            self._collector = None
 
-    async def _score_one(self, tokens, version):
-        from vllm import SamplingParams
-
-        key = VALUE_REQUEST_PREFIX + uuid.uuid4().hex
-        request_id = key + ":"
-        complete = False
-        consumed = False
-        try:
-            final = None
-            async for output in self.engine.generate(
-                {"prompt_token_ids": list(tokens), "cache_salt": key},
-                SamplingParams(
-                    max_tokens=1, temperature=0.0, detokenize=False,
-                    ignore_eos=True,
-                ),
-                request_id=request_id,
-            ):
-                final = output
-            complete = True
-            if final is None or not final.outputs or final.outputs[0].finish_reason not in {"length", "stop"}:
-                raise RuntimeError("Rollout value prefill did not finish normally.")
-            records = await all_worker_rpc(self.engine, "take_rollout_values", key=key)
-            consumed = True
-            records = [record for record in records if record is not None]
-            if not records:
-                raise RuntimeError("No vLLM worker returned rollout values.")
-            record = records[0]
-            values = record["values"]
-            if (
-                any(item["version"] != version for item in records)
-                or len(values) != len(tokens)
-                or any(value is None for value in values)
-            ):
-                raise RuntimeError("Incomplete rollout values or mismatched critic snapshot.")
-            # TP replicas see the same final hidden states and must agree.
-            for other in records[1:]:
-                if other["values"] != values:
-                    raise RuntimeError("vLLM tensor-parallel ranks disagree on rollout values.")
-            if not torch.isfinite(torch.tensor(values)).all():
-                raise RuntimeError("Rollout critic returned non-finite values.")
-            return values
-        finally:
-            if not complete:
-                await self.engine.abort(request_id)
-            if not consumed:
-                await all_worker_rpc(self.engine, "take_rollout_values", key=key)
+    @staticmethod
+    def _align_values(workers, key: str, token_count: int) -> tuple[list[float], list[int]]:
+        if token_count == 0:
+            return [], []
+        records = [worker[key] for worker in workers if key in worker]
+        if not records:
+            raise RuntimeError(f"No vLLM worker returned rollout values for {key}.")
+        values, versions = [], []
+        for offset in range(token_count):
+            entry = records[0].get(offset)
+            if entry is None:
+                raise RuntimeError(f"Missing rollout value for {key} at output offset {offset}.")
+            if any(record.get(offset) != entry for record in records[1:]):
+                raise RuntimeError(f"vLLM worker ranks disagree on rollout values for {key}.")
+            value, version = entry
+            if not math.isfinite(value) or type(version) is not int or version < 0:
+                raise RuntimeError(f"Invalid value or snapshot version for {key} at offset {offset}.")
+            values.append(value)
+            versions.append(version)
+        return values, versions

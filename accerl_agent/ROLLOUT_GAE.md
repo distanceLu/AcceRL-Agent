@@ -1,8 +1,8 @@
-# JIT GAE + EMA 联合消融
+# Rollout GAE
 
 默认 `--ppo-gae-mode jit` 保留原有实现和优势归一化选项。
 
-在原启动命令末尾增加 `--ppo-gae-mode rollout`，启用联合消融：
+在启动命令末尾增加 `--ppo-gae-mode rollout` 即可启用 rollout GAE。
 
 ```bash
 bash accerl_agent/train_textworld_ppo.sh --ppo-gae-mode rollout
@@ -16,28 +16,23 @@ bash accerl_agent/train_textworld_ppo_gipo.sh --ppo-gae-mode rollout
 
 ## 数据与更新语义
 
-1. rollout worker 完成轨迹后，请求 vLLM 对完整轨迹做 value 推理。
-   推理使用最近一次同步的共享 backbone 和配套的 FP32 Value Head，
-   不增加另一份 backbone。每次同步均从同一 optimizer step 收集这两部分权重。
-2. value 请求使用独立的 prefix-cache salt，重新计算完整上下文。
-   分块 prefill 的所有块使用同一 critic 快照。同步前停止接收新 value 请求，
-   等待已经接收的请求全部完成，然后才暂停推理、更新权重。
-3. rollout worker 在 CPU 上调用原有 GAE kernel。response 位置 `p` 使用
-   hidden state `p-1` 的 value。prompt、observation、abort token 仅作为上下文，
-   不加入 GAE 时间轴。保留原有奖励、gamma、lambda、terminated/truncated 语义，
-   包括 `step_limit` 和 `history_limit` 不 bootstrap 的现有行为。
-4. replay 保存 response-token 对齐的 `raw_advantages`、`returns` 和
-   `value_version`（critic 快照的 optimizer step）。`returns = A + V_snapshot`。
-   再次抽样时保持这些数据不变；原有 behavior logprob 不变。
-5. trainer 汇总本次 optimizer step 内所有 rank、所有 pack 的有效 response
-   token，以 FP64 汇总 `sum(A)`、`sum(A²)`、`count`，使用总体方差计算
-   `(A - mean) / (std + ppo_adv_norm_eps)`。3 个 rank 各 32 pack 时，共统计 96 pack。
-   仅 actor 使用归一化优势；critic 使用原始冻结 return。
-6. trainer 仍计算当前 logprob 和当前 value 并反向传播；不运行 GAE，不进行
-   target prepass，不读取或更新优势 EMA。每个 pack 只有一次训练前向。
+1. vLLM 在动作生成时，把用于预测 token `p` 的 hidden state `p-1` 同时交给
+   LM Head 和同步到推理卡的 FP32 Value Head。Value 复用现有的骨干前向和 prefix
+   cache。GPU worker 按批取回标量 value，并按实际返回的 token 对齐。
+2. 中断续写保留已有 token、logprob 和 value。同步后生成的 token 使用当时的 critic
+   版本，因此同一动作或同一局可以包含多个版本的 value。
+3. CPU rollout worker 在一局结束后，用对齐到有效 response token 的 value 和奖励算
+   GAE。Replay 保存冻结的 `raw_advantages`、`returns` 和 `value_version`，其中
+   `value_version` 记录使用过的最新 critic optimizer step。
+4. `won`、`lost`、`step_limit` 和 `history_limit` 仍按终止处理。环境若返回需要
+   bootstrap 的截断，且最终 observation 尚未经过模型，该局照常计入 rollout 指标，
+   训练样本会跳过 replay 并记录原因。
+5. Trainer 按当前 optimizer window 的全 rank 有效 response token，汇总 FP64 的
+   `sum(A)`、`sum(A²)` 和 `count`，用总体方差归一化 actor advantage。Critic 使用
+   原始冻结 return。每个 pack 做一次带梯度的训练前向和反向。
 
-这是同时移除 JIT GAE 和 EMA 的实验。额外的完整轨迹 value 推理会增加 rollout
-成本，并可能增加同步前等待时间；比较吞吐时需要计入这部分工作。
+对比 11 月 4 日的历史实验时，应注明当时用整条轨迹的额外 prefill 和单一快照构造目标。
+当前实现按生成时的 value 构造目标，并省去这次 prefill。
 
 ## 验证
 
