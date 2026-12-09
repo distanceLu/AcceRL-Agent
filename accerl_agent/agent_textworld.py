@@ -1519,6 +1519,9 @@ class FSDPTrainWorker:
         self.ppo_adv_ema_mean: float | None = None
         self.ppo_adv_ema_variance: float | None = None
         self.pending_prepared_samples: List[RLSample] = []
+        self.replay_batch_fetch_seconds = 0.0
+        self.replay_committed_ids: set[str] = set()
+        self.replay_committed_uses = 0
         self._ppo_forward_buffers_validated = False # PPO两次forward安全检查
 
         # FSDP2 worker rank 0 additionally handles vLLM weight transfer.
@@ -1815,6 +1818,7 @@ class FSDPTrainWorker:
 
     def _sample_fixed_episode_batch(self) -> List[RLSample]:
         """Select exactly this rank's episode-use quota, before any packing."""
+        batch_started = time.perf_counter()
         self._wait_for_replay_warmup()
         quota = self.args.global_batch_size // self.fsdp_world_size
         collected = []
@@ -1845,6 +1849,9 @@ class FSDPTrainWorker:
                 )
             if accepted == 0:
                 time.sleep(self.args.replay_wait_sleep_seconds)
+        self.replay_batch_fetch_seconds = getattr(self, "replay_batch_fetch_seconds", 0.0) + (
+            time.perf_counter() - batch_started
+        )
         return collected
 
     def _next_varlen_cpu_pack(
@@ -1916,7 +1923,7 @@ class FSDPTrainWorker:
             valid_trajectory_count=valid_trajectory_count,
             telemetry_samples=tuple((sample.telemetry_id, sample.created_monotonic_ns,
                                      sum(end - start for start, end in sample.response_spans)) for sample in collected)
-                              if self.research is not None else (),
+                              if self.research is not None or getattr(self.args, "log_replay_usage", False) else (),
         )
 
     def _compute_rl_loss(
@@ -3321,6 +3328,12 @@ class FSDPTrainWorker:
 
         ep_metrics = self._reduce_ep_dispatch_metrics()
         current_lr = self._finalize_optimizer_step()
+        if getattr(self.args, "log_replay_usage", False):
+            sample_ids = [
+                sample_id for pack in window for sample_id, _, _ in pack.telemetry_samples
+            ]
+            self.replay_committed_uses += len(sample_ids)
+            self.replay_committed_ids.update(sample_ids)
         if self.research is not None:
             self.research.emit("optimizer_committed", optimizer_step=self.optimizer_step,
                                train_window_step=getattr(self, "train_window_step", 0) + 1,
@@ -3494,6 +3507,7 @@ class FSDPTrainWorker:
         if num_optimizer_steps < 1:
             raise ValueError("num_optimizer_steps must be >= 1")
         start_optimizer_step = self.optimizer_step
+        self.replay_batch_fetch_seconds = 0.0
         self.train_window_step = getattr(self, "train_window_step", 0)
         start_window_step = self.train_window_step
         # The caller has already published these weights. Callers that omit the
@@ -3612,6 +3626,12 @@ class FSDPTrainWorker:
             "segment_version_lag_mean": version_lag_mean,
             "learning_rate": self.optimizer.param_groups[0]["lr"],
         }
+        if getattr(self.args, "log_replay_usage", False):
+            result.update(
+                replay_batch_fetch_seconds=self.replay_batch_fetch_seconds,
+                replay_committed_uses=self.replay_committed_uses,
+                replay_unique_committed=len(self.replay_committed_ids),
+            )
         k2_tokens = sum(float(step["global_valid_token_count"]) for step in global_steps if "k2_kl" in step)
         result["segment_k2_kl"] = (
             sum(float(step["k2_kl"]) * float(step["global_valid_token_count"])
@@ -4281,12 +4301,15 @@ class StatsActor:
 class ReplayBufferActor:
     """Replay buffer that stores rollout-produced RL samples."""
 
-    def __init__(self, capacity: int, rank: int):
+    def __init__(self, capacity: int, rank: int, mode: str = "retain"):
         self.rank = int(rank)
+        self.mode = mode
         wait_for_selected_ray_actor_debugger("replay", self.rank)
         self.samples = deque(maxlen=capacity)
+        self.admitted_count = 0
 
     def add_samples(self, samples: List[RLSample]) -> None:
+        self.admitted_count += len(samples)
         self.samples.extend(samples)
 
     def sample(self, batch_size: int) -> List[RLSample]:
@@ -4295,12 +4318,15 @@ class ReplayBufferActor:
         sample_count = min(batch_size, len(self.samples))
         if sample_count == 0:
             return []
+        if self.mode == "consume_once":
+            return [self.samples.popleft() for _ in range(sample_count)]
         return random.sample(list(self.samples), sample_count)
 
     def get_stats(self) -> Dict[str, int]:
         return {
             "size": len(self.samples),
             "capacity": self.samples.maxlen or 0,
+            "admitted_count": self.admitted_count,
         }
 
 
@@ -5035,7 +5061,7 @@ class TextWorldRolloutWorkerActor:
             )
             for game_file in self.game_files
         }
-        self.stopped = False
+        self.stop_requested = asyncio.Event()
         self.inference_wait_started_at = None
         self.begin_diagnostics_interval()
         if self._log_detail:
@@ -5051,7 +5077,7 @@ class TextWorldRolloutWorkerActor:
         return self.worker_id == 0
 
     async def stop(self):
-        self.stopped = True
+        self.stop_requested.set()
 
     def begin_diagnostics_interval(self) -> None:
         now = time.perf_counter()
@@ -5200,7 +5226,7 @@ class TextWorldRolloutWorkerActor:
         self,
         states: List[TextWorldTrajectoryState],
     ) -> int:
-        if self.stopped:
+        if self.stop_requested.is_set():
             return 0
 
         active_states = [
@@ -5526,7 +5552,11 @@ class TextWorldRolloutWorkerActor:
                     transcript_ids=transcript_ids,
                     won=bool(infos.get("won", False)),
                     lost=bool(infos.get("lost", False)),
-                    telemetry_id=(str(uuid.uuid4()) if self.research is not None or os.environ.get("TW_EVENT_DIR") else ""),
+                    telemetry_id=(
+                        str(uuid.uuid4())
+                        if self.research is not None or os.environ.get("TW_EVENT_DIR")
+                        or getattr(self.args, "log_replay_usage", False) else ""
+                    ),
                 )
                 states.append(state)
                 if getattr(self.args, "pbrs_reward", False):
@@ -5565,6 +5595,8 @@ class TextWorldRolloutWorkerActor:
                     if self.research is not None:
                         from testForAcceRL.live import attach_sample
                         sample = attach_sample(self.research, state, sample)
+                    elif sample is not None and getattr(self.args, "log_replay_usage", False):
+                        sample = replace(sample, telemetry_id=state.telemetry_id)
                     if sample is not None:
                         samples.append(sample)
                         train_action_reward_stats[episode_index] = (
@@ -5609,9 +5641,16 @@ class TextWorldRolloutWorkerActor:
     async def run(self) -> Dict[str, int]:
         if self.args.rl_algorithm == "ppo" and self.game_scheduler is None:
             raise RuntimeError("PPO rollout workers require the shared game scheduler")
+        batch_delay = self.args.rollout_batch_delay_seconds
         episode_index = 0
         episode_count = 0
-        while not self.stopped:
+        while not self.stop_requested.is_set():
+            if episode_index and batch_delay > 0:
+                try:
+                    await asyncio.wait_for(self.stop_requested.wait(), timeout=batch_delay)
+                    break
+                except asyncio.TimeoutError:
+                    pass
             if self.args.rl_algorithm == "ppo":
                 game_files = await self.game_scheduler.get_batch.remote(
                     self.args.rollout_batch_size
@@ -5622,7 +5661,7 @@ class TextWorldRolloutWorkerActor:
                     (self.worker_id + episode_index) % len(self.game_files)
                 ]
                 game_files = [game_file] * self.args.grpo_group_size
-            if self.stopped:
+            if self.stop_requested.is_set():
                 break
             await self._run_textworld_batch(game_files)
             episode_index += 1
@@ -5912,6 +5951,7 @@ async def run_textworld_train(args: argparse.Namespace):
             ReplayBufferActor.remote(
                 capacity=args.replay_capacity,
                 rank=rank,
+                mode=args.replay_mode,
             )
             for rank in range(args.fsdp_world_size)
         ]
@@ -5922,7 +5962,7 @@ async def run_textworld_train(args: argparse.Namespace):
         print(
             "[replay] "
             f"Created {len(replay_buffers)} ReplayBufferActor instances "
-            f"(capacity={args.replay_capacity} samples each, "
+            f"(mode={args.replay_mode}, capacity={args.replay_capacity} samples each, "
             f"min_replay_size_per_rank={args.min_replay_size_per_rank})."
         )
 
@@ -6054,6 +6094,7 @@ async def run_textworld_train(args: argparse.Namespace):
             f"num_replay_buffers={len(replay_buffers)} "
             "replay_assignment=worker_id_mod_fsdp_world_size "
             f"rollout_batch_size={args.rollout_batch_size} "
+            f"rollout_batch_delay_seconds={args.rollout_batch_delay_seconds} "
             f"rl_algorithm={args.rl_algorithm} "
             f"grpo_group_size={args.grpo_group_size} "
             f"gae_gamma={args.gae_gamma} "
@@ -6241,6 +6282,22 @@ async def run_textworld_train(args: argparse.Namespace):
                 if tag.startswith(ACTION_REWARD_METRICS_PREFIX):
                     writer.add_scalar(tag, value, tb_step)
             writer.add_scalar("Replay/FillRatio", replay_fill_ratio, tb_step)
+            if args.log_replay_usage:
+                uses = sum(summary["replay_committed_uses"] for summary in summaries)
+                unique = sum(summary["replay_unique_committed"] for summary in summaries)
+                writer.add_scalar("Replay/CommittedTrajectoryUses", uses, tb_step)
+                writer.add_scalar("Replay/UniqueCommittedTrajectories", unique, tb_step)
+                writer.add_scalar("Replay/UsesPerUniqueTrajectory", uses / max(unique, 1), tb_step)
+                writer.add_scalar(
+                    "Replay/AdmittedTrajectories",
+                    sum(stats["admitted_count"] for stats in replay_stats),
+                    tb_step,
+                )
+                writer.add_scalar(
+                    "Replay/BatchFetchMaxRankSeconds",
+                    max(summary["replay_batch_fetch_seconds"] for summary in summaries),
+                    tb_step,
+                )
             if rank0_summary["optimizer_steps_run"] > 0:
                 writer.add_scalar(
                     "Replay/TrainSampleTrainerVersionLagMean",
@@ -6817,6 +6874,17 @@ def parse_args() -> argparse.Namespace:
         help="SAPO gate temperature for negative advantages.",
     )
     parser.add_argument(
+        "--replay-mode",
+        choices=("retain", "consume_once"),
+        default="retain",
+        help="Keep sampled trajectories for replay, or remove them on first dispatch.",
+    )
+    parser.add_argument(
+        "--log-replay-usage",
+        action="store_true",
+        help="Track replay fetch time and per-trajectory use counts for fixed-episode PPO.",
+    )
+    parser.add_argument(
         "--replay-capacity",
         type=int,
         default=None,
@@ -7001,6 +7069,12 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--rollout-batch-delay-seconds",
+        type=float,
+        default=0.0,
+        help="Extra wall-clock seconds each training rollout worker waits between batches.",
+    )
+    parser.add_argument(
         "--rollout-stop-timeout",
         type=float,
         default=10.0,
@@ -7152,6 +7226,8 @@ def validate_args(args: argparse.Namespace) -> None:
             raise ValueError("--global-batch-size and --grad-accum-steps are mutually exclusive")
     elif args.grad_accum_steps is None or args.grad_accum_steps < 1:
         raise ValueError("--grad-accum-steps must be >= 1 in fixed-pack mode")
+    if args.log_replay_usage and (global_batch_size is None or args.rl_algorithm != "ppo"):
+        raise ValueError("--log-replay-usage requires fixed-episode PPO (--global-batch-size)")
     if args.max_steps < 1:
         raise ValueError("--max-steps must be >= 1")
     if args.stop_after_steps < 0:
@@ -7232,6 +7308,8 @@ def validate_args(args: argparse.Namespace) -> None:
         )
     if args.rollout_batch_size < 1:
         raise ValueError("--rollout-batch-size must be >= 1")
+    if not math.isfinite(args.rollout_batch_delay_seconds) or args.rollout_batch_delay_seconds < 0:
+        raise ValueError("--rollout-batch-delay-seconds must be finite and >= 0")
     if args.grpo_group_size < 1:
         raise ValueError("--grpo-group-size must be >= 1")
     if args.grpo_adv_eps <= 0:

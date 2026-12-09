@@ -39,7 +39,7 @@ def production_dispatch():
         if isinstance(node, ast.ClassDef) and node.name in {"StatsActor", "TextWorldGameSchedulerActor"}:
             node.decorator_list = []
     namespace = dict(
-        __name__=__name__, argparse=argparse, dataclass=dataclass, field=field,
+        __name__=__name__, argparse=argparse, asyncio=asyncio, dataclass=dataclass, field=field,
         deque=deque, math=math, os=os, time=time, uuid=uuid,
         ShuffledGameQueue=ShuffledGameQueue,
         ACTION_REWARD_METRICS_PREFIX=ACTION_REWARD_METRICS_PREFIX,
@@ -110,6 +110,7 @@ class TextWorldGameDispatchTests(unittest.IsolatedAsyncioTestCase):
         worker = worker_class.__new__(worker_class)
         worker.args = SimpleNamespace(
             rl_algorithm=algorithm, rollout_batch_size=8, grpo_group_size=3,
+            rollout_batch_delay_seconds=0.0,
             tw_max_episode_steps=2, ppo_gae_mode="jit", seed=42,
         )
         worker.worker_id = worker_id
@@ -118,7 +119,7 @@ class TextWorldGameDispatchTests(unittest.IsolatedAsyncioTestCase):
         worker.game_scheduler = scheduler
         worker.infer_actor = SimpleNamespace()
         worker.research = None
-        worker.stopped = False
+        worker.stop_requested = asyncio.Event()
         worker.inference_wait_started_at = None
         worker.begin_diagnostics_interval()
         worker.stats = self.production["StatsActor"](192, 600)
@@ -245,7 +246,7 @@ class TextWorldGameDispatchTests(unittest.IsolatedAsyncioTestCase):
         async def fast_batch(games):
             fast_batches.append(games)
             if len(fast_batches) == 2:
-                fast.stopped = True
+                await fast.stop()
 
         slow._run_textworld_batch = slow_batch
         fast._run_textworld_batch = fast_batch
@@ -263,7 +264,7 @@ class TextWorldGameDispatchTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(all(len(set(batch)) == 8 for _, batch in claims))
             self.assertEqual(scheduler.queue.dispatched, 24)
             self.assertEqual(fast_result, {"batches": 2, "episodes": 16})
-            slow.stopped = True
+            await slow.stop()
             release_slow.set()
             self.assertEqual(await asyncio.wait_for(slow_task, timeout=2),
                              {"batches": 1, "episodes": 8})
@@ -290,13 +291,38 @@ class TextWorldGameDispatchTests(unittest.IsolatedAsyncioTestCase):
         async def complete(games):
             batches.append(games)
             if len(batches) == 2:
-                worker.stopped = True
+                await worker.stop()
 
         worker._run_textworld_batch = complete
         result = await worker.run()
         self.assertEqual([len(batch) for batch in batches], [8, 2])
         self.assertEqual(set(game for batch in batches for game in batch), set(games))
         self.assertEqual(result, {"batches": 2, "episodes": 10})
+
+    async def test_stop_interrupts_delay_before_next_rollout_batch(self):
+        claim = mock.AsyncMock(return_value=self.games[:8])
+        worker = self.worker(scheduler=SimpleNamespace(
+            get_batch=SimpleNamespace(remote=claim),
+        ))
+        worker.args.rollout_batch_delay_seconds = 60.0
+        worker._run_textworld_batch = mock.AsyncMock()
+        waiting = asyncio.Event()
+        wait_for_stop = worker.stop_requested.wait
+
+        async def track_wait():
+            waiting.set()
+            return await wait_for_stop()
+
+        worker.stop_requested.wait = track_wait
+        work = asyncio.create_task(worker.run())
+        try:
+            await asyncio.wait_for(waiting.wait(), timeout=2)
+            claim.assert_awaited_once_with(8)
+            self.assertFalse(work.done())
+        finally:
+            await worker.stop()
+            result = await asyncio.wait_for(work, timeout=2)
+        self.assertEqual(result, {"batches": 1, "episodes": 8})
 
     async def test_grpo_group_remains_same_game_and_does_not_claim_ppo_queue(self):
         scheduler = SimpleNamespace(get_batch=SimpleNamespace(remote=mock.AsyncMock(
@@ -307,7 +333,7 @@ class TextWorldGameDispatchTests(unittest.IsolatedAsyncioTestCase):
 
         async def finish_and_stop(states):
             result = await finish(states)
-            worker.stopped = True
+            await worker.stop()
             return result
 
         worker._run_textworld_step_batch = finish_and_stop
