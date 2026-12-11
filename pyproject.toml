@@ -1,0 +1,10 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "accerl-agent"
+version = "0.0.0"
+
+[tool.setuptools]
+packages = ["accerl_agent"]
