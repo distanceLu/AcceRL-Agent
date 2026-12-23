@@ -1456,7 +1456,7 @@ class FSDPTrainWorker:
             optimizer_groups.append(
                 {
                     "params": self.value_head_parameters,
-                    "lr": args.learning_rate,
+                    "lr": getattr(args, "value_head_learning_rate", args.learning_rate),
                     "group_name": "value_head",
                 }
             )
@@ -1667,20 +1667,19 @@ class FSDPTrainWorker:
             "optimizer pre-step parameter check"
         )
 
-        torch.nn.utils.clip_grad_norm_(
+        self.last_gradient_norm = torch.nn.utils.clip_grad_norm_(
             self.trainable_parameter_list,
-            max_norm=1.0,
+            max_norm=getattr(self.args, "max_grad_norm", 1.0),
             error_if_nonfinite=True,
             foreach=False,
         )
-        current_lr = self._get_current_lr(
-            self.optimizer_step,
-            self.args.learning_rate,
-            self.args.lr_warmup_steps,
-            self.args.max_steps,
-        )
         for param_group in self.optimizer.param_groups:
-            param_group["lr"] = current_lr
+            peak_lr = self.args.learning_rate
+            if param_group.get("group_name") == "value_head":
+                peak_lr = getattr(self.args, "value_head_learning_rate", peak_lr)
+            param_group["lr"] = self._get_current_lr(
+                self.optimizer_step, peak_lr, self.args.lr_warmup_steps, self.args.max_steps,
+            )
 
         self.optimizer.step()
         self.optimizer.zero_grad(set_to_none=True)
@@ -1689,7 +1688,7 @@ class FSDPTrainWorker:
         )
         self.optimizer_step += 1
         self._validate_fp32_optimizer_state_once()
-        return current_lr
+        return self.optimizer.param_groups[0]["lr"]
 
     def _get_current_lr(
         self,
@@ -1705,6 +1704,8 @@ class FSDPTrainWorker:
         effective_step = current_step - start_step
         if warmup_steps > 0 and effective_step < warmup_steps:
             return peak_lr * (effective_step / warmup_steps)
+        if getattr(self.args, "lr_scheduler", "cosine") == "constant_with_warmup":
+            return peak_lr
 
         decay_steps = total_steps - start_step - warmup_steps
         if decay_steps <= 0:
@@ -4416,6 +4417,8 @@ class InterruptibleGenerationRunner:
             }
             if self.collect_logprobs:
                 sampling_kwargs["logprobs"] = 1
+            if getattr(state, "sampling_seed", None) is not None:
+                sampling_kwargs["seed"] = (state.sampling_seed + len(state.output_tokens)) % (2**63)
             sampling_params = SamplingParams(**sampling_kwargs)
             request_id = (
                 f"online-sync-{state.index}-v{attempt_version}-"
@@ -4534,7 +4537,7 @@ class VLLMInferenceActor:
             enforce_eager=True,
             tensor_parallel_size=args.infer_tp_size,
             data_parallel_size=args.infer_size,
-            enable_expert_parallel=True,
+            enable_expert_parallel=getattr(args, "infer_expert_parallel", True),
             distributed_executor_backend="mp",
             data_parallel_backend="mp",
             gpu_memory_utilization=0.8,
@@ -6489,7 +6492,7 @@ async def run_textworld_train(args: argparse.Namespace):
         ray.shutdown()
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv=None, *, require_textworld=True) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
             "Run a minimal Ray FSDP trainer + vLLM interruptible inference "
@@ -6511,7 +6514,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--tw-game-dir",
-        required=True,
+        required=require_textworld,
         help="Directory containing TextWorld .z8 games.",
     )
     parser.add_argument(
@@ -7036,7 +7039,7 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Optional maximum number of full-policy sync rounds in the demo.",
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.clip_eps <= 0:
         raise ValueError(f"--clip-eps must be > 0, got {args.clip_eps}")
     if args.old_new_kl_coef < 0:
