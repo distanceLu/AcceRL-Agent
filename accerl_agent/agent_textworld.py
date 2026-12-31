@@ -51,7 +51,6 @@ from vllm.distributed.weight_transfer.nccl_engine import (
 from vllm.v1.executor import Executor
 
 from accerl_agent.ppo_value import (
-    HLGaussValueHead,
     TokenValueHead,
     load_value_head_checkpoint,
     save_value_head_checkpoint,
@@ -69,7 +68,6 @@ from accerl_agent.rl_data import (
     RawPPOSample,
     TerminationReason,
     _compute_batched_token_gae_unchecked,
-    _parallel_reverse_affine_scan,
     classify_textworld_termination_reason,
     freeze_rollout_ppo_response_targets,
     textworld_ppo_boundary_is_terminal,
@@ -209,7 +207,6 @@ class PPOValueView:
     bootstrap_values: torch.Tensor
     bootstrap_mask: torch.Tensor
     action_end_mask: torch.Tensor | None = field(default=None, kw_only=True)
-    value_logits: torch.Tensor | None = field(default=None, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -219,7 +216,6 @@ class PPOFlatTokenView(PPOValueView):
     current_logprobs: torch.Tensor
     old_logprobs: torch.Tensor
     model_outputs_finite: torch.Tensor | None = None
-    policy_entropy: torch.Tensor | None = None
 
 
 @dataclass(frozen=True)
@@ -295,9 +291,6 @@ class PPOReductionStats(PackedTensorStats):
     value_loss_trajectory_sum: torch.Tensor
     kl_trajectory_sum: torch.Tensor
     value_loss_token_sum: torch.Tensor
-    value_squared_error_sum: torch.Tensor
-    hl_gauss_entropy_sum: torch.Tensor
-    hl_gauss_clipped_count: torch.Tensor
     kl_token_sum: torch.Tensor
     valid_trajectory_count: torch.Tensor
     clip_count: torch.Tensor
@@ -309,8 +302,6 @@ class PPOReductionStats(PackedTensorStats):
     raw_advantage_count: torch.Tensor
     terminated_count: torch.Tensor
     truncated_count: torch.Tensor
-    policy_entropy_sum: torch.Tensor
-    policy_entropy_token_count: torch.Tensor
 
 
 def set_seed(seed: int) -> None:
@@ -388,16 +379,6 @@ def _compute_token_logprobs_fp32(
         labels,
         reduction="none",
     )
-
-
-@torch.no_grad()
-def _compute_policy_entropy_sum(logits: torch.Tensor, temperature: float) -> torch.Tensor:
-    """Sum full-vocabulary entropy in nats over the selected action positions."""
-    entropy_sum = logits.new_zeros((), dtype=torch.float32)
-    for chunk in logits.split(64):
-        log_probs = F.log_softmax(chunk.float() / temperature, dim=-1)
-        entropy_sum -= log_probs.exp().mul_(log_probs).sum()
-    return entropy_sum
 
 
 def pick_dtype(dtype_name: str) -> torch.dtype:
@@ -904,7 +885,7 @@ def build_value_head(
     args: argparse.Namespace,
     model,
     device,
-) -> Tuple[TokenValueHead | HLGaussValueHead | None, bool]:
+) -> Tuple[TokenValueHead | None, bool]:
     """Build and optionally restore the PPO-only Value Head."""
     if args.rl_algorithm != "ppo":
         return None, False
@@ -915,16 +896,6 @@ def build_value_head(
             "The policy model config must define a positive integer "
             f"hidden_size; got {hidden_size!r}."
         )
-    if getattr(args, "hl_gauss_num_bins", 0):
-        # Each rank must start from the same dense head before FSDP shards it.
-        with torch.random.fork_rng(devices=[]):
-            torch.random.default_generator.manual_seed(args.seed)
-            head = HLGaussValueHead(
-                hidden_size, mlp_size=args.hl_gauss_mlp_size,
-                num_bins=args.hl_gauss_num_bins, v_min=args.hl_gauss_v_min,
-                v_max=args.hl_gauss_v_max, sigma=args.hl_gauss_sigma,
-            )
-        return head.to(device=device), False
     value_head = TokenValueHead(hidden_size=hidden_size, bias=True).to(
         device=device
     )
@@ -1485,7 +1456,7 @@ class FSDPTrainWorker:
             optimizer_groups.append(
                 {
                     "params": self.value_head_parameters,
-                    "lr": getattr(args, "value_head_learning_rate", args.learning_rate),
+                    "lr": args.learning_rate,
                     "group_name": "value_head",
                 }
             )
@@ -1696,28 +1667,20 @@ class FSDPTrainWorker:
             "optimizer pre-step parameter check"
         )
 
-        actor_max_norm = getattr(self.args, "max_grad_norm", 1.0)
-        if getattr(self.args, "hl_gauss_num_bins", 0):
-            self.last_gradient_norm = torch.nn.utils.clip_grad_norm_(
-                self.policy_trainable_parameters, actor_max_norm, error_if_nonfinite=True, foreach=False,
-            )
-            self.last_critic_gradient_norm = torch.nn.utils.clip_grad_norm_(
-                self.value_head_parameters, self.args.critic_max_grad_norm,
-                error_if_nonfinite=True, foreach=False,
-            )
-        else:
-            self.last_gradient_norm = torch.nn.utils.clip_grad_norm_(
-                self.trainable_parameter_list, actor_max_norm, error_if_nonfinite=True, foreach=False,
-            )
+        torch.nn.utils.clip_grad_norm_(
+            self.trainable_parameter_list,
+            max_norm=1.0,
+            error_if_nonfinite=True,
+            foreach=False,
+        )
+        current_lr = self._get_current_lr(
+            self.optimizer_step,
+            self.args.learning_rate,
+            self.args.lr_warmup_steps,
+            self.args.max_steps,
+        )
         for param_group in self.optimizer.param_groups:
-            peak_lr = self.args.learning_rate
-            warmup_steps = self.args.lr_warmup_steps
-            if param_group.get("group_name") == "value_head":
-                peak_lr = getattr(self.args, "value_head_learning_rate", peak_lr)
-                warmup_steps = getattr(self.args, "value_head_lr_warmup_steps", warmup_steps)
-            param_group["lr"] = self._get_current_lr(
-                self.optimizer_step, peak_lr, warmup_steps, self.args.max_steps,
-            )
+            param_group["lr"] = current_lr
 
         self.optimizer.step()
         self.optimizer.zero_grad(set_to_none=True)
@@ -1726,7 +1689,7 @@ class FSDPTrainWorker:
         )
         self.optimizer_step += 1
         self._validate_fp32_optimizer_state_once()
-        return self.optimizer.param_groups[0]["lr"]
+        return current_lr
 
     def _get_current_lr(
         self,
@@ -1742,8 +1705,6 @@ class FSDPTrainWorker:
         effective_step = current_step - start_step
         if warmup_steps > 0 and effective_step < warmup_steps:
             return peak_lr * (effective_step / warmup_steps)
-        if getattr(self.args, "lr_scheduler", "cosine") == "constant_with_warmup":
-            return peak_lr
 
         decay_steps = total_steps - start_step - warmup_steps
         if decay_steps <= 0:
@@ -2124,12 +2085,7 @@ class FSDPTrainWorker:
             (response_hidden, bootstrap_hidden),
             dim=0,
         )
-        prediction = self.value_head(all_value_hidden)
-        value_logits = None
-        if getattr(self.args, "hl_gauss_num_bins", 0):
-            value_logits = prediction
-            prediction = self.value_head.decode(value_logits)
-        all_values = prediction
+        all_values = self.value_head(all_value_hidden)
         response_value_count = int(response_hidden.shape[0])
         current_values = all_values[:response_value_count]
         sample_count = int(batch["response_counts"].numel())
@@ -2159,7 +2115,6 @@ class FSDPTrainWorker:
             bootstrap_values=bootstrap_values,
             bootstrap_mask=bootstrap_mask,
             action_end_mask=batch.get("response_action_ends"),
-            value_logits=value_logits[:response_value_count] if value_logits is not None else None,
         )
 
     def _forward_ppo_token_view(
@@ -2200,9 +2155,6 @@ class FSDPTrainWorker:
             logits = outputs.logits
             valid_logits = logits[0]
 
-        policy_entropy = None
-        if torch.is_grad_enabled() and getattr(self.args, "monitor_policy_entropy", False):
-            policy_entropy = _compute_policy_entropy_sum(valid_logits, self.args.infer_temperature)
         current_logprobs = _compute_token_logprobs_fp32(
             valid_logits, batch["input_ids"][0, batch["target_indices"]],
         )
@@ -2222,7 +2174,6 @@ class FSDPTrainWorker:
             old_logprobs=batch["response_logprobs"].float(),
             **vars(values),
             model_outputs_finite=model_outputs_finite,
-            policy_entropy=policy_entropy,
         )
 
     @staticmethod
@@ -2383,12 +2334,6 @@ class FSDPTrainWorker:
                 action_end_mask=dense_action_end_mask,
             )
         )
-        if view.value_logits is not None:
-            # The critic target is an observed discounted return, independent of the head.
-            continue_trace = dense_valid_mask & ~(dense_terminated | dense_truncated)
-            dense_returns = _parallel_reverse_affine_scan(
-                dense_rewards, continue_trace.to(dense_rewards.dtype) * self.args.gae_gamma,
-            )
         raw_advantages = dense_advantages[
             view.response_sample_indices,
             view.response_ordinals,
@@ -2520,9 +2465,8 @@ class FSDPTrainWorker:
 
     def _zero_ppo_loss(self, view: PPOFlatTokenView) -> Tuple[torch.Tensor, torch.Tensor]:
         # Every FSDP root participates in backward for a discarded joint update.
-        value_output = view.current_values if view.value_logits is None else view.value_logits
         return (
-            graph_zero(view.current_logprobs, value_output, view.bootstrap_values),
+            graph_zero(view.current_logprobs, view.current_values, view.bootstrap_values),
             PPOReductionStats.zeros(self.device),
         )
 
@@ -2534,7 +2478,6 @@ class FSDPTrainWorker:
         actor_advantages: torch.Tensor,
         returns: torch.Tensor,
         check_early_stop: bool = True,
-        critic_token_scale: float | None = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Compute loss for targets derived from a validated PPO pack."""
         if check_early_stop:
@@ -2622,11 +2565,7 @@ class FSDPTrainWorker:
             sample_count,
         )
         residuals = returns.detach().float() - view.current_values.float()
-        squared_error = residuals.square()
-        if view.value_logits is None:
-            value_loss_tokens = 0.5 * squared_error
-        else:
-            value_loss_tokens = self.value_head.loss(view.value_logits, returns)
+        value_loss_tokens = 0.5 * residuals.float().square()
         value_loss_trajectory_sum, value_loss_token_sum, _ = (
             sum_token_values_by_trajectory(
                 value_loss_tokens,
@@ -2646,13 +2585,9 @@ class FSDPTrainWorker:
                 sample_count,
             )
         )
-        critic_loss_sum = (
-            value_loss_trajectory_sum if critic_token_scale is None
-            else value_loss_token_sum * critic_token_scale
-        )
         trajectory_loss_sum = (
             policy_trajectory_sum
-            + self.args.value_loss_coef * critic_loss_sum
+            + self.args.value_loss_coef * value_loss_trajectory_sum
             + self.args.old_new_kl_coef * kl_trajectory_sum
         )
         loss_inputs = [
@@ -2676,20 +2611,11 @@ class FSDPTrainWorker:
             values_detached = view.current_values.detach().float()
             returns_float = returns.float()
             raw_advantages64 = raw_advantages.double()
-            entropy_sum = values_detached.new_zeros(())
-            clipped_count = values_detached.new_zeros(())
-            if view.value_logits is not None:
-                value_logprobs = F.log_softmax(view.value_logits.float(), dim=-1)
-                entropy_sum = -(value_logprobs.exp() * value_logprobs).sum()
-                clipped_count = ((returns < self.value_head.v_min) | (returns > self.value_head.v_max)).sum()
             stats = PPOReductionStats(
                 policy_trajectory_sum=policy_trajectory_sum,
                 value_loss_trajectory_sum=value_loss_trajectory_sum,
                 kl_trajectory_sum=kl_trajectory_sum,
                 value_loss_token_sum=value_loss_token_sum,
-                value_squared_error_sum=squared_error.detach().sum(),
-                hl_gauss_entropy_sum=entropy_sum,
-                hl_gauss_clipped_count=clipped_count,
                 kl_token_sum=kl_token_sum,
                 valid_trajectory_count=valid_trajectory_count,
                 clip_count=clipped_mask.sum(),
@@ -2703,12 +2629,6 @@ class FSDPTrainWorker:
                 ),
                 terminated_count=view.terminated.sum(),
                 truncated_count=view.truncated.sum(),
-                policy_entropy_sum=(
-                    view.policy_entropy if view.policy_entropy is not None else values_detached.new_zeros(())
-                ),
-                policy_entropy_token_count=valid_trajectory_count.new_tensor(
-                    view.current_logprobs.numel() if view.policy_entropy is not None else 0
-                ),
             ).pack()
         return trajectory_loss_sum, stats
 
@@ -2718,7 +2638,6 @@ class FSDPTrainWorker:
         *,
         ema_mean: float | None = None,
         ema_scale: float | None = None,
-        critic_token_scale: float | None = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Hot-path PPO objective for a CPU-validated packed batch."""
         self._observe_ppo_raw_kl(view)
@@ -2753,7 +2672,6 @@ class FSDPTrainWorker:
             actor_advantages=actor_advantages,
             returns=returns,
             check_early_stop=False,
-            critic_token_scale=critic_token_scale,
         )
 
     def _compute_packed_ppo_reduction_sums(
@@ -2763,7 +2681,6 @@ class FSDPTrainWorker:
         max_seqlen: int,
         ema_mean: float | None = None,
         ema_scale: float | None = None,
-        critic_token_scale: float | None = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         return self._compute_ppo_reduction_sums_unchecked(
             self._forward_ppo_token_view(
@@ -2772,7 +2689,6 @@ class FSDPTrainWorker:
             ),
             ema_mean=ema_mean,
             ema_scale=ema_scale,
-            critic_token_scale=critic_token_scale,
         )
 
     def _validate_prepared_packed_ppo_batch(
@@ -3116,12 +3032,6 @@ class FSDPTrainWorker:
             self._ppo_token_filter_state = None
             self._ppo_raw_kl_state = None
 
-    def _critic_uses_token_reduction(self) -> bool:
-        return (
-            bool(getattr(self.args, "hl_gauss_num_bins", 0))
-            and getattr(self.args, "critic_loss_reduction", "token_equal") == "token_equal"
-        )
-
     def _run_ppo_optimizer_window(
         self, trainer_optimizer_step: int, guard: K2EarlyStopState | None,
     ) -> Dict[str, object]:
@@ -3143,13 +3053,6 @@ class FSDPTrainWorker:
                 "trajectories."
             )
 
-        critic_token_equal = self._critic_uses_token_reduction()
-        # The final backward divides by the global trajectory count. This
-        # rescales the critic numerator to use the global token count instead.
-        loss_kwargs = (
-            {"critic_token_scale": global_valid_trajectory_count / global_valid_token_count}
-            if critic_token_equal else {}
-        )
         rollout_gae = getattr(self.args, "ppo_gae_mode", "jit") == "rollout"
         normalization_mode = self.args.ppo_advantage_normalization
         ema_mode = normalization_mode in ("ema_rms", "ema_zscore")
@@ -3259,7 +3162,6 @@ class FSDPTrainWorker:
                         raw_advantages=raw_advantages,
                         actor_advantages=actor_advantages,
                         returns=returns,
-                        **loss_kwargs,
                     )
                 )
             else:
@@ -3269,7 +3171,6 @@ class FSDPTrainWorker:
                         max_seqlen=prepared.max_seqlen,
                         ema_mean=ema_mean,
                         ema_scale=ema_scale,
-                        **loss_kwargs,
                     )
                 )
             backward_loss = (
@@ -3438,8 +3339,7 @@ class FSDPTrainWorker:
             stats["policy_trajectory_sum"] / trajectory_count
         )
         value_loss_mean = (
-            stats["value_loss_token_sum"] / token_count if critic_token_equal
-            else stats["value_loss_trajectory_sum"] / trajectory_count
+            stats["value_loss_trajectory_sum"] / trajectory_count
         )
         kl_trajectory_mean = (
             stats["kl_trajectory_sum"] / trajectory_count
@@ -3873,16 +3773,6 @@ class FSDPTrainWorker:
             aggregate_ppo_stats["value_loss_token_sum"]
             / token_denominator
         )
-        if self._critic_uses_token_reduction():
-            value_loss_mean = value_loss_token_mean
-        value_mse_mean = 2.0 * value_loss_token_mean
-        if getattr(self.args, "hl_gauss_num_bins", 0):
-            value_mse_mean = aggregate_ppo_stats["value_squared_error_sum"] / token_denominator
-            result.update(
-                segment_value_mse_mean=value_mse_mean,
-                hl_gauss_entropy=aggregate_ppo_stats["hl_gauss_entropy_sum"] / token_denominator,
-                hl_gauss_clip_fraction=aggregate_ppo_stats["hl_gauss_clipped_count"] / token_denominator,
-            )
         kl_token_mean = (
             aggregate_ppo_stats["kl_token_sum"] / token_denominator
         )
@@ -3904,7 +3794,7 @@ class FSDPTrainWorker:
         _, raw_advantage_std = moments("raw_advantage")
         residual_mean = return_mean - value_mean
         residual_variance = max(
-            value_mse_mean - residual_mean * residual_mean,
+            2.0 * value_loss_token_mean - residual_mean * residual_mean,
             0.0,
         )
         return_variance = return_std * return_std
@@ -3941,9 +3831,6 @@ class FSDPTrainWorker:
                 ),
             }
         )
-        entropy_token_count = aggregate_ppo_stats["policy_entropy_token_count"]
-        if entropy_token_count:
-            result["policy_entropy"] = aggregate_ppo_stats["policy_entropy_sum"] / entropy_token_count
         dist.barrier()
         return result
 
@@ -4276,8 +4163,6 @@ class OnlineGenerationState:
     stop_reason: Literal["length", "stop", "tool_calls", "abort"] | None = None
     output_values: List[float] = field(default_factory=list)
     output_value_versions: List[int] = field(default_factory=list)
-    kv_cache_recompute_seconds: float = 0.0
-    kv_cache_recompute_count: int = 0
 
     @property
     def remaining_max_tokens(self) -> int:
@@ -4469,7 +4354,7 @@ class InterruptibleGenerationRunner:
         self,
         engine,
         temperature: float = 1.0,
-        top_p: float | None = 1.0,
+        top_p: float = 1.0,
         stop_sequences: List[str] | None = None,
         collect_logprobs: bool = False,
         max_resubmit_retries: int = 200,
@@ -4488,7 +4373,6 @@ class InterruptibleGenerationRunner:
         self._active_attempts = 0
         self._active_changed = asyncio.Condition()
         self.research_observer = None
-        self.measure_kv_cache_recompute = False
 
     def pause(self) -> None:
         self.resume_event.clear()
@@ -4514,7 +4398,6 @@ class InterruptibleGenerationRunner:
             await self._active_changed.wait_for(lambda: self._active_attempts == 0)
 
     async def generate(self, state: OnlineGenerationState) -> OnlineGenerationState:
-        previous_attempt_version = None
         for attempt in range(1, self.max_resubmit_retries + 1):
             # 如果当前正在weight update的attempt还没结束，就等着，不要开始新的generate attempt
             await self.resume_event.wait()
@@ -4525,24 +4408,14 @@ class InterruptibleGenerationRunner:
                 return state
 
             attempt_version = self.version
-            measure_recompute = (
-                self.measure_kv_cache_recompute
-                and previous_attempt_version is not None
-                and attempt_version != previous_attempt_version
-                and bool(state.output_tokens)
-            )
-            previous_attempt_version = attempt_version
             sampling_kwargs = {
                 "temperature": getattr(state, "sampling_temperature", self.temperature),
+                "top_p": self.top_p,
                 "max_tokens": remaining,
                 "stop": self.stop_sequences,
             }
-            if self.top_p is not None:
-                sampling_kwargs["top_p"] = self.top_p
             if self.collect_logprobs:
                 sampling_kwargs["logprobs"] = 1
-            if getattr(state, "sampling_seed", None) is not None:
-                sampling_kwargs["seed"] = (state.sampling_seed + len(state.output_tokens)) % (2**63)
             sampling_params = SamplingParams(**sampling_kwargs)
             request_id = (
                 f"online-sync-{state.index}-v{attempt_version}-"
@@ -4567,18 +4440,6 @@ class InterruptibleGenerationRunner:
                         request_id=request_id,
                     ):
                         final_output = request_output
-                        if measure_recompute:
-                            metrics = request_output.metrics
-                            if (
-                                metrics is not None
-                                and metrics.num_generation_tokens > 0
-                                and 0 < metrics.scheduled_ts <= metrics.first_token_ts
-                            ):
-                                state.kv_cache_recompute_seconds += (
-                                    metrics.first_token_ts - metrics.scheduled_ts
-                                )
-                                state.kv_cache_recompute_count += 1
-                                measure_recompute = False
                         if self.research_observer is not None:
                             self.research_observer.stream(state, request_id, request_output)
                         request_finished = bool(getattr(request_output, "finished", False))
@@ -4673,7 +4534,7 @@ class VLLMInferenceActor:
             enforce_eager=True,
             tensor_parallel_size=args.infer_tp_size,
             data_parallel_size=args.infer_size,
-            enable_expert_parallel=getattr(args, "infer_expert_parallel", True),
+            enable_expert_parallel=True,
             distributed_executor_backend="mp",
             data_parallel_backend="mp",
             gpu_memory_utilization=0.8,
@@ -6628,7 +6489,7 @@ async def run_textworld_train(args: argparse.Namespace):
         ray.shutdown()
 
 
-def parse_args(argv=None, *, require_textworld=True) -> argparse.Namespace:
+def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
             "Run a minimal Ray FSDP trainer + vLLM interruptible inference "
@@ -6650,7 +6511,7 @@ def parse_args(argv=None, *, require_textworld=True) -> argparse.Namespace:
     )
     parser.add_argument(
         "--tw-game-dir",
-        required=require_textworld,
+        required=True,
         help="Directory containing TextWorld .z8 games.",
     )
     parser.add_argument(
@@ -7175,7 +7036,7 @@ def parse_args(argv=None, *, require_textworld=True) -> argparse.Namespace:
         default=None,
         help="Optional maximum number of full-policy sync rounds in the demo.",
     )
-    args = parser.parse_args(argv)
+    args = parser.parse_args()
     if args.clip_eps <= 0:
         raise ValueError(f"--clip-eps must be > 0, got {args.clip_eps}")
     if args.old_new_kl_coef < 0:
