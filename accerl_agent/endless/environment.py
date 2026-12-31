@@ -134,7 +134,13 @@ async def open_worker(root, model, run_dir, concurrency, generate=None, *, mode=
                 await asyncio.gather(*worker.generations, return_exceptions=True)
 
 
-def trajectory_sample(episode, payload, max_length):
+def episode_token_count(payload):
+    return (len(payload["prompt_ids"]) + len(payload["response_ids"])
+            + payload.get("final_observation_tokens", 0))
+
+
+def trajectory_sample(episode, payload, max_length, *, length_penalty_threshold=0,
+                      length_penalty_per_token=0.0):
     prompt = payload["prompt_ids"]
     response = payload["response_ids"]
     masks = payload["loss_mask"]
@@ -157,11 +163,24 @@ def trajectory_sample(episode, payload, max_length):
             spans[-1] = (spans[-1][0], index + 1)
         else:
             spans.append((index, index + 1))
+    response_rewards = tuple(rewards[i] for i in positions)
+    episode_tokens = episode_token_count(payload)
+    if length_penalty_per_token and episode_tokens > length_penalty_threshold:
+        prompt_tokens = len(prompt)
+        # Each action token owns the positions up to the next action token.
+        # This assigns observation costs, including the final observation,
+        # to the last token of the action that produced them.
+        action_tokens = [prompt_tokens + i for i in positions]
+        next_positions = action_tokens[1:] + [episode_tokens]
+        response_rewards = tuple(
+            reward - length_penalty_per_token * max(0, end - max(start, length_penalty_threshold))
+            for reward, start, end in zip(response_rewards, action_tokens, next_positions)
+        )
     return RawPPOSample(
         input_ids=tuple(prompt + response),
         response_spans=tuple(spans),
         response_logprobs=tuple(logprobs[i] for i in positions),
-        response_rewards=tuple(rewards[i] for i in positions),
+        response_rewards=response_rewards,
         boundary_kind="terminated",
         behavior_version=max(versions),
         telemetry_oldest_version=min(versions),

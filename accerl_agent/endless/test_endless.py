@@ -33,6 +33,25 @@ class TranscriptTests(unittest.TestCase):
 
 
 class ProgressTests(unittest.TestCase):
+    def test_resume_allows_only_the_opted_in_pack_cap_change(self):
+        from accerl_agent.endless.train import check_resume_identity, config_digest
+
+        config = dict(max_sequences_per_pack=0, train_token_budget=18432)
+        identity = dict(config_sha256=config_digest(config), parquet_sha256="data", protocol="protocol")
+        capped = dict(identity, config_sha256=config_digest(dict(config, max_sequences_per_pack=4)))
+        self.assertFalse(check_resume_identity(identity, identity, config, None))
+        self.assertTrue(check_resume_identity(capped, identity, config, 4))
+        with self.assertRaisesRegex(RuntimeError, "configuration or dataset changed"):
+            check_resume_identity(capped, identity, config, None)
+        for mismatched in (
+            dict(capped, parquet_sha256="different"),
+            dict(capped, protocol="different"),
+            dict(capped, config_sha256=config_digest(dict(config, max_sequences_per_pack=4,
+                                                         train_token_budget=8192))),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "configuration or dataset changed"):
+                check_resume_identity(mismatched, identity, config, 4)
+
     def test_sequence_has_16_samples_per_prompt_and_random_access_resume(self):
         ids = [str(i) for i in range(37)]
         sequence = EpisodeSequence(ids, 42)
@@ -80,6 +99,8 @@ class OptimizerTests(unittest.TestCase):
         self.assertEqual(args.global_batch_size, 255)
         self.assertEqual(args.global_batch_size // args.fsdp_world_size, 85)
         self.assertEqual(args.min_replay_size_per_rank, 85)
+        self.assertEqual(args.train_max_sequences_per_pack, 0)
+        self.assertEqual(args.train_token_budget, 18432)
         self.assertEqual(args.weight_decay, 0.01)
 
         def optimizer():
