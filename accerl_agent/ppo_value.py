@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 from dataclasses import asdict, dataclass, fields
 from typing import Any, Mapping
@@ -109,6 +110,37 @@ class TokenValueHead(torch.nn.Module):
             self.weight,
             self.bias,
         ).squeeze(-1)
+
+
+class HLGaussValueHead(torch.nn.Module):
+    """Detached FP32 MLP predicting a categorical distribution over returns."""
+
+    def __init__(self, hidden_size, *, mlp_size, num_bins, v_min, v_max, sigma):
+        super().__init__()
+        self.norm = torch.nn.RMSNorm(hidden_size)
+        self.input_projection = torch.nn.Linear(hidden_size, mlp_size)
+        self.output_projection = torch.nn.Linear(mlp_size, num_bins)
+        self.v_min = v_min
+        self.v_max = v_max
+        self.sigma = sigma
+        edges = torch.linspace(v_min, v_max, num_bins + 1, dtype=torch.float32)
+        self.register_buffer("edges", edges, persistent=False)
+        self.register_buffer("centers", (edges[:-1] + edges[1:]) / 2, persistent=False)
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        hidden_states = self.norm(hidden_states.detach().float())
+        return self.output_projection(F.silu(self.input_projection(hidden_states)))
+
+    @torch.no_grad()
+    def decode(self, logits: torch.Tensor) -> torch.Tensor:
+        return (logits.float().softmax(dim=-1) * self.centers).sum(dim=-1)
+
+    def loss(self, logits: torch.Tensor, returns: torch.Tensor) -> torch.Tensor:
+        targets = returns.detach().float().clamp(self.v_min, self.v_max)
+        cdf = torch.erf((self.edges - targets.unsqueeze(-1)) / (math.sqrt(2) * self.sigma))
+        target_mass = cdf.diff(dim=-1)
+        target_probs = target_mass / target_mass.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+        return -(target_probs * F.log_softmax(logits.float(), dim=-1)).sum(dim=-1)
 
 
 def value_head_checkpoint_paths(checkpoint_root: str) -> tuple[str, str]:

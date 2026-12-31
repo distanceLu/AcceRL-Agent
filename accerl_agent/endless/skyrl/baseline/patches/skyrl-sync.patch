@@ -1,0 +1,136 @@
+--- a/skyrl-train/skyrl_train/trainer.py
++++ b/skyrl-train/skyrl_train/trainer.py
+@@ -140,6 +140,11 @@
+         if self.train_dataset is not None:
+             self.train_dataloader = build_dataloader(self.cfg, self.train_dataset, is_train=True)
+             self.total_training_steps = len(self.train_dataloader) * self.cfg.trainer.epochs
++            explicit_steps = getattr(self.cfg.trainer, "max_rollout_steps", None)
++            if explicit_steps is not None:
++                self.total_training_steps = explicit_steps
++                # An epoch-boundary snapshot may restore an exhausted iterator once.
++                self.cfg.trainer.epochs = math.ceil(explicit_steps / len(self.train_dataloader)) + 1
+ 
+     @torch.no_grad()
+     async def eval(self) -> Dict[str, float]:
+@@ -183,6 +188,10 @@
+             with Timer("load_checkpoints"):
+                 self.global_step, _ = self.load_checkpoints()
+ 
++        last_step = self.total_training_steps
++        pause_step = getattr(self.cfg.trainer, "stop_after_rollout_step", None)
++        run_until = min(pause_step, last_step) if pause_step is not None else last_step
++
+         # Prepare weights for sampling
+         with Timer("sync_weights"):
+             await self.dispatch.save_weights_for_sampler()
+@@ -193,6 +202,10 @@
+                 eval_metrics = await self.eval()
+                 self.tracker.log(eval_metrics, step=self.global_step, commit=True)
+ 
++        if self.global_step >= run_until:
++            logger.info(f"Reached requested rollout step {run_until}")
++            return
++
+         # initialize kl controller
+         if self.cfg.trainer.algorithm.use_kl_in_reward:
+             self.reward_kl_controller = get_kl_controller(self.cfg.trainer.algorithm)
+@@ -201,6 +214,7 @@
+         pbar = tqdm(total=self.total_training_steps, initial=self.global_step, desc="Training Batches Processed")
+         start_epoch = self.global_step // len(self.train_dataloader)
+         self.global_step += 1  # start training at global_step 1
++        completed_last_step = False
+         for epoch in range(start_epoch, self.cfg.trainer.epochs):
+             for iter, rand_prompts in enumerate(self.train_dataloader):
+                 with Timer("step", self.all_timings):
+@@ -286,12 +300,16 @@
+                         status = self.train_critic_and_policy(training_input)
+ 
+                     # 5. conditionally save checkpoints and hf model
+-                    if self.cfg.trainer.ckpt_interval > 0 and self.global_step % self.cfg.trainer.ckpt_interval == 0:
++                    if self.cfg.trainer.ckpt_interval > 0 and (
++                        self.global_step % self.cfg.trainer.ckpt_interval == 0 or self.global_step == last_step
++                    ):
+                         with Timer("save_checkpoints", self.all_timings):
+                             self.save_checkpoints()
+                     if (
+                         self.cfg.trainer.hf_save_interval > 0
+-                        and self.global_step % self.cfg.trainer.hf_save_interval == 0
++                        and (
++                            self.global_step % self.cfg.trainer.hf_save_interval == 0 or self.global_step == last_step
++                        )
+                     ):
+                         with Timer("save_hf_model", self.all_timings):
+                             self.save_models()
+@@ -333,22 +351,20 @@
+                 # update progress bar after logging
+                 pbar.update(1)
+ 
++                del training_input, generator_output
++                if self.global_step == run_until:
++                    completed_last_step = True
++                    break
+                 self.global_step += 1
+-
+-                del training_input, generator_output
++            if completed_last_step:
++                break
+ 
+         pbar.close()
++        if not completed_last_step:
++            raise RuntimeError(f"Training data exhausted before rollout step {run_until}")
+         if self.colocate_all:
+             await self.inference_engine_client.sleep()
+-        if self.cfg.trainer.ckpt_interval > 0:
+-            with Timer("save_checkpoints", self.all_timings):
+-                self.save_checkpoints()
+-                logger.info("Saved final checkpoint.")
+-        if self.cfg.trainer.hf_save_interval > 0:
+-            with Timer("save_hf_model", self.all_timings):
+-                self.save_models()
+-                logger.info("Saved final model.")
+-        logger.info("Training done!")
++        logger.info(f"Stopped after rollout step {self.global_step}")
+ 
+     def _remove_tail_data(self, entries: List[Any]) -> List[Any]:
+         """Remove tail data to have even shards in terms of *effective* samples.
+@@ -1213,7 +1229,7 @@
+                 torch.save(dataloader_state_dict, f)
+             logger.info(f"Saved dataloader state to {dataloader_save_path}")
+         except Exception as e:
+-            logger.warning(f"Failed to save dataloader state: {e}")
++            raise RuntimeError("Failed to save complete dataloader state") from e
+ 
+         # Save additional trainer state
+         trainer_state = {
+@@ -1332,11 +1348,9 @@
+                 self.train_dataloader.load_state_dict(dataloader_state)
+                 logger.info("Successfully loaded dataloader state")
+             except Exception as e:
+-                logger.warning(f"Failed to load dataloader state: {e}. Dataloader will start from beginning.")
++                raise RuntimeError("Failed to restore complete dataloader state") from e
+         else:
+-            logger.warning(
+-                f"No dataloader state found at {dataloader_state_path}. Dataloader will start from beginning."
+-            )
++            raise FileNotFoundError(f"No dataloader state found at {dataloader_state_path}")
+ 
+         # 3. Load policy checkpoint (dispatch handles offload/backload)
+         logger.info(f"Loading policy checkpoint from {policy_ckpt_dir}")
+--- a/skyrl-train/skyrl_train/workers/worker.py
++++ b/skyrl-train/skyrl_train/workers/worker.py
+@@ -899,6 +899,15 @@
+                 "final_loss": loss.item(),
+                 "policy_loss": policy_loss.item(),
+                 "policy_entropy": entropy.item(),
++                "approx_kl_old_new": masked_mean(
++                    compute_approx_kl(
++                        old_action_log_probs.detach().float(),
++                        action_log_probs.detach().float(),
++                        loss_mask=loss_mask,
++                        kl_estimator_type="k3",
++                    ),
++                    loss_mask,
++                ).item(),
+                 "response_length": num_actions,
+                 "policy_lr": self.scheduler.get_last_lr()[0],
+                 "loss_fn_outputs": loss_fn_outputs,

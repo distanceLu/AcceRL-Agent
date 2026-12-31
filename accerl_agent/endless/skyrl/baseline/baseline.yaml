@@ -1,0 +1,18 @@
+# Merged over the official cb0ae75 base_qwen.yaml and the locked SkyRL defaults.
+trainer:
+  epochs: 1000   # Upper guard. The explicit rollout-step cap sets the scheduler and normal termination.
+  algorithm:
+    kl_estimator_type: k3
+    policy_loss_type: regular
+  placement:
+    colocate_all: true
+  bf16: true
+  eval_before_train: false
+  ckpt_interval: 10
+  max_ckpts_to_keep: 3
+  hf_save_interval: 50
+  dump_eval_results: true
+  logger: [tensorboard, console]
+generator:
+  engine_init_kwargs:
+    enable_chunked_prefill: true

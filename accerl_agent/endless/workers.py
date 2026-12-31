@@ -53,6 +53,8 @@ class EndlessInferenceActor(VLLMInferenceActor):
     def __init__(self, args, dtype):
         super().__init__(args, dtype)
         self.runner.stop_sequences = None
+        self.runner.top_p = None
+        self.runner.measure_kv_cache_recompute = True
         self.pause_started = None
         self.paused_seconds = 0.0
 
@@ -89,7 +91,9 @@ class EndlessInferenceActor(VLLMInferenceActor):
         return dict(tokens=result.output_tokens, logprobs=result.output_logprobs,
                     versions=result.output_versions, stop_reason=result.stop_reason,
                     seconds=time.monotonic() - started,
-                    sync_wait_seconds=self.pause_clock() - pause_before)
+                    sync_wait_seconds=self.pause_clock() - pause_before,
+                    kv_cache_recompute_seconds=state.kv_cache_recompute_seconds,
+                    kv_cache_recompute_count=state.kv_cache_recompute_count)
 
 
 class EndlessTrainWorker(FSDPTrainWorker):
@@ -112,7 +116,15 @@ class EndlessTrainWorker(FSDPTrainWorker):
         self.committed_loss_tokens = 0
         result = super().train_until_next_sync(*args, **kwargs)
         gradient_norm = getattr(self, "last_gradient_norm", None)
-        if isinstance(gradient_norm, DTensor):
+        if getattr(self.args, "hl_gauss_num_bins", 0):
+            critic_norm = self.last_critic_gradient_norm
+            if isinstance(critic_norm, DTensor):
+                critic_norm = critic_norm.full_tensor()
+            if isinstance(gradient_norm, DTensor):
+                gradient_norm = gradient_norm.full_tensor()
+            result.update(actor_gradient_norm=float(gradient_norm.item()),
+                          critic_gradient_norm=float(critic_norm.item()))
+        elif isinstance(gradient_norm, DTensor):
             gradient_norm = gradient_norm.to_local()
         value_head_lr = next(
             group["lr"] for group in self.optimizer.param_groups if group["group_name"] == "value_head"

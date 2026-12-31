@@ -95,6 +95,8 @@ async def serve(mode, model, run_dir, concurrency):
             context["sampled_tokens"] += len(tokens)
             context["inference_seconds"] += result.get("seconds", 0.0)
             context["sync_wait_seconds"] += result.get("sync_wait_seconds", 0.0)
+            context["kv_cache_recompute_seconds"] += result.get("kv_cache_recompute_seconds", 0.0)
+            context["kv_cache_recompute_count"] += result.get("kv_cache_recompute_count", 0)
             if result["stop_reason"] == "abort":
                 raise RuntimeError("Inference aborted before the turn completed")
             if not tokens:
@@ -105,6 +107,12 @@ async def serve(mode, model, run_dir, concurrency):
                 response_logprobs=[result["logprobs"]])
 
     class Generator(SkyRLGymGenerator):
+        def get_obs_ids_from_obs(self, new_obs, is_done):
+            obs_ids = super().get_obs_ids_from_obs(new_obs, is_done)
+            # SkyRL trims the final observation from the training transcript.
+            current.get()["final_observation_tokens"] = len(obs_ids)
+            return obs_ids
+
         async def agent_loop(self, *args, **kwargs):
             supplied = current.get(None)
             context = supplied if supplied is not None else self.new_context()
@@ -122,7 +130,9 @@ async def serve(mode, model, run_dir, concurrency):
 
         @staticmethod
         def new_context(**kwargs):
-            return dict(versions=[], sampled_tokens=0, inference_seconds=0.0, sync_wait_seconds=0.0, **kwargs)
+            return dict(versions=[], sampled_tokens=0, inference_seconds=0.0, sync_wait_seconds=0.0,
+                        kv_cache_recompute_seconds=0.0, kv_cache_recompute_count=0,
+                        final_observation_tokens=0, **kwargs)
 
     generator = Generator(cfg.generator, cfg.environment.skyrl_gym, Client(), tokenizer, model)
 
@@ -142,6 +152,9 @@ async def serve(mode, model, run_dir, concurrency):
         result["sampled_tokens"] = context["sampled_tokens"]
         result["inference_seconds"] = context["inference_seconds"]
         result["sync_wait_seconds"] = context["sync_wait_seconds"]
+        result["kv_cache_recompute_seconds"] = context["kv_cache_recompute_seconds"]
+        result["kv_cache_recompute_count"] = context["kv_cache_recompute_count"]
+        result["final_observation_tokens"] = context["final_observation_tokens"]
         outcome = context["env"].outcome
         result["timed_out"] = bool(outcome.get("timed_out", False))
         result["failed_init"] = bool(outcome.get("init_failed", False))

@@ -2,6 +2,7 @@
 
 import argparse
 import asyncio
+from contextlib import AsyncExitStack
 import csv
 import fcntl
 import hashlib
@@ -13,7 +14,7 @@ import signal
 import tempfile
 import time
 
-from accerl_agent.endless.environment import EpisodeError, open_worker, smoke, trajectory_sample
+from accerl_agent.endless.environment import EpisodeError, episode_token_count, open_worker, smoke, trajectory_sample
 from accerl_agent.endless.state import (
     CHECKPOINT_INTERVAL, EPISODES_PER_STEP, FULL_BUDGET, VALIDATION_INTERVAL,
     EpisodeSequence, Progress, checkpoint_name, commit_checkpoint, latest_checkpoint,
@@ -24,6 +25,9 @@ from accerl_agent.endless.state import (
 def training_arguments(config):
     from accerl_agent.agent_textworld import parse_args
 
+    temperature = config.get("infer_temperature", 0.6)
+    if not math.isfinite(temperature) or temperature <= 0:
+        raise ValueError("Endless sampling temperature must be finite and positive")
     max_length = config["max_input_length"] + config["max_generate_length"]
     max_updates = FULL_BUDGET * config["replay_target_uses"] // config["train_batch_size"] + 1
     flags = {
@@ -34,17 +38,18 @@ def training_arguments(config):
         "infer-size": 1, "infer-tp-size": 1, "vllm-max-model-len": max_length,
         "vllm-max-num-seqs": config["concurrency"],
         "vllm-max-num-batched-tokens": config["train_token_budget"],
-        "infer-temperature": 0.6, "infer-top-p": 1.0,
+        "infer-temperature": temperature,
         "global-batch-size": config["train_batch_size"], "max-steps": max_updates,
         "replay-capacity": config["replay_capacity_per_rank"], "replay-sample-timeout-seconds": 90,
         "sync-every-optimizer-steps": config["sync_every_updates"],
         "learning-rate": config["learning_rate"], "lr-warmup-steps": config.get("lr_warmup_steps", 0),
         "weight-decay": config.get("weight_decay", 0.0),
         "seed": config["seed"], "rl-algorithm": "ppo", "ppo-gae-mode": "jit",
-        "gae-gamma": 1.0, "gae-lambda": 1.0, "ppo-advantage-normalization": "ema_zscore",
+        "gae-gamma": config.get("gae_gamma", 1.0), "gae-lambda": config.get("gae_lambda", 1.0),
+        "ppo-advantage-normalization": "ema_zscore",
         "ppo-advantage-ema-beta": config["ema_beta"], "clip-mode": "gipo",
         "gipo-sigma": config["gipo_sigma"], "value-loss-coef": config["value_loss_coef"],
-        "old-new-kl-coef": 0.0,
+        "old-new-kl-coef": config.get("old_new_kl_coef", 0.0),
     }
     argv = ["--gradient-checkpointing"]
     for key, value in flags.items():
@@ -53,6 +58,27 @@ def training_arguments(config):
     args.infer_expert_parallel = False
     args.max_grad_norm = config["max_grad_norm"]
     args.value_head_learning_rate = config.get("value_head_learning_rate", args.learning_rate)
+    args.value_head_lr_warmup_steps = config.get("value_head_lr_warmup_steps", args.lr_warmup_steps)
+    if type(args.value_head_lr_warmup_steps) is not int or args.value_head_lr_warmup_steps < 0:
+        raise ValueError("Value head warmup must be a nonnegative integer number of optimizer steps")
+    if "hl_gauss_num_bins" in config:
+        args.critic_loss_reduction = config.get("critic_loss_reduction", "token_equal")
+        if args.critic_loss_reduction not in ("token_equal", "trajectory_equal"):
+            raise ValueError("HL-Gauss critic loss reduction must be token_equal or trajectory_equal")
+        args.hl_gauss_num_bins = config["hl_gauss_num_bins"]
+        args.hl_gauss_mlp_size = config["hl_gauss_mlp_size"]
+        args.hl_gauss_v_min = config["hl_gauss_v_min"]
+        args.hl_gauss_v_max = config["hl_gauss_v_max"]
+        args.hl_gauss_sigma = config["hl_gauss_sigma"]
+        args.critic_max_grad_norm = config["critic_max_grad_norm"]
+        if (type(args.hl_gauss_num_bins) is not int or args.hl_gauss_num_bins < 2
+                or type(args.hl_gauss_mlp_size) is not int or args.hl_gauss_mlp_size < 1
+                or not all(math.isfinite(value) for value in (
+                    args.hl_gauss_v_min, args.hl_gauss_v_max, args.hl_gauss_sigma, args.critic_max_grad_norm,
+                ))
+                or args.hl_gauss_v_min >= args.hl_gauss_v_max
+                or args.hl_gauss_sigma <= 0 or args.critic_max_grad_norm <= 0):
+            raise ValueError("Invalid Endless HL-Gauss value head configuration")
     args.lr_scheduler = config.get("lr_scheduler", "cosine")
     if args.lr_scheduler not in ("cosine", "constant_with_warmup"):
         raise ValueError(f"Unknown Endless learning rate scheduler: {args.lr_scheduler}")
@@ -63,6 +89,20 @@ def training_arguments(config):
 
 def rate(numerator, seconds):
     return numerator / seconds if seconds > 0 else 0.0
+
+
+def config_digest(config):
+    return hashlib.sha256(json.dumps(config, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def check_resume_identity(saved, expected, config, previous_pack_cap):
+    if saved == expected:
+        return False
+    if previous_pack_cap is not None:
+        previous = dict(config, max_sequences_per_pack=previous_pack_cap)
+        if saved == dict(expected, config_sha256=config_digest(previous)):
+            return True
+    raise RuntimeError("Frozen experiment configuration or dataset changed across resume")
 
 
 def percentiles(values):
@@ -78,6 +118,9 @@ class FullRun:
         self.cli, self.config, self.writer, self.ray = cli, config, writer, ray
         self.directory = cli.run_dir
         self.args = training_arguments(config)
+        self.args.monitor_policy_entropy = cli.monitor_policy_entropy or config.get("monitor_policy_entropy", False)
+        self.length_penalty_threshold = config.get("length_penalty_threshold", 0)
+        self.length_penalty_per_token = config.get("length_penalty_per_token", 0.0)
         self.progress = Progress()
         self.workers, self.buffers = [], []
         self.inference = None
@@ -186,7 +229,8 @@ class FullRun:
         write_json(self.directory / "optimizer" / f"{progress.optimizer_step:06d}.json", metrics)
         for key, value in metrics.items():
             if isinstance(value, (float, int)):
-                self.writer.add_scalar(f"optimizer/{key}", value, progress.optimizer_step)
+                tag = "policy/policy_entropy" if key == "policy_entropy" else f"optimizer/{key}"
+                self.writer.add_scalar(tag, value, progress.optimizer_step)
         for row in results:
             for key in ("peak_allocated_bytes", "peak_reserved_bytes"):
                 self.writer.add_scalar(f"gpu/rank_{row['rank']}/{key}", row[key], progress.optimizer_step)
@@ -197,16 +241,24 @@ class FullRun:
         payload = result or {}
         env = payload.get("env_metrics", {})
         failed_env = failure or payload.get("failed_init") or env.get("instance_lost")
-        sample = trajectory_sample(episode, result, self.args.max_length) if result is not None else None
-        if sample is not None and not failed_env:
+        reward = sum(payload.get("reward", [])) if payload else 0.0
+        if reward not in (0.0, 1.0):
+            raise ValueError("Endless reported a non-binary terminal reward")
+        sample = None if result is None or failed_env else trajectory_sample(
+            episode, result, self.args.max_length,
+            length_penalty_threshold=self.length_penalty_threshold,
+            length_penalty_per_token=self.length_penalty_per_token,
+        )
+        training_reward = None
+        length_penalty = None
+        if sample is not None:
+            training_reward = math.fsum(sample.response_rewards)
+            length_penalty = reward - training_reward
             rank = progress.accepted % len(self.buffers)
             self.buffer_sizes[rank] = await self.buffers[rank].add_samples.remote([sample])
             progress.accepted += 1
         else:
             progress.discarded += 1
-        reward = sum(payload.get("reward", [])) if payload else 0.0
-        if reward not in (0.0, 1.0):
-            raise ValueError("Endless reported a non-binary terminal reward")
         progress.completed += 1
         progress.failed += bool(failed_env)
         progress.timed_out += bool(payload.get("timed_out"))
@@ -222,17 +274,25 @@ class FullRun:
                 updated_at_unix=time.time(),
             ))
         return dict(episode=episode, task_id=task_id, reward=reward, seconds=seconds,
-                    accepted=sample is not None and not failed_env, env_failure=bool(failed_env),
+                    accepted=sample is not None, env_failure=bool(failed_env),
                     timed_out=bool(payload.get("timed_out")), error=error,
                     generated_tokens=sum(payload.get("loss_mask", [])),
+                    episode_tokens=episode_token_count(result) if result is not None else None,
+                    training_reward=training_reward, length_penalty=length_penalty,
                     inference_seconds=payload.get("inference_seconds", 0.0),
                     sync_wait_seconds=payload.get("sync_wait_seconds", 0.0),
+                    kv_cache_recompute_seconds=payload.get("kv_cache_recompute_seconds", 0.0),
+                    kv_cache_recompute_count=payload.get("kv_cache_recompute_count", 0),
                     min_policy_version=min(payload["versions"]) if payload.get("versions") else None,
                     max_policy_version=max(payload["versions"]) if payload.get("versions") else None, **env)
 
     def record_sampling(self, rows, seconds):
         progress = self.progress
         step = progress.completed // EPISODES_PER_STEP
+        recompute_seconds = sum(row["kv_cache_recompute_seconds"] for row in rows)
+        recompute_count = sum(row["kv_cache_recompute_count"] for row in rows)
+        lengths = [row["episode_tokens"] for row in rows if row["episode_tokens"] is not None]
+        penalties = [row["length_penalty"] for row in rows if row["length_penalty"] is not None]
         payload = dict(
             equivalent_step=step, completed=progress.completed, reward=sum(row["reward"] for row in rows) / len(rows),
             rollout_seconds=seconds, episodes_per_second=rate(len(rows), seconds),
@@ -240,8 +300,17 @@ class FullRun:
             episode_seconds=percentiles([row["seconds"] for row in rows]),
             turns=percentiles([row.get("turns", 0) for row in rows]),
             generated_tokens=percentiles([row["generated_tokens"] for row in rows]),
+            episode_tokens=percentiles(lengths),
+            episode_tokens_mean=rate(sum(lengths), len(lengths)),
+            length_penalty_mean=rate(sum(penalties), len(penalties)),
+            length_penalty_fraction=rate(sum(penalty > 0 for penalty in penalties), len(penalties)),
+            training_reward_mean=rate(sum(row["training_reward"] for row in rows if row["accepted"]),
+                                      len(penalties)),
             environment_seconds=percentiles([row.get("environment_seconds", 0.0) for row in rows]),
             sync_wait_seconds=percentiles([row["sync_wait_seconds"] for row in rows]),
+            kv_cache_recompute_seconds=recompute_seconds,
+            kv_cache_recompute_count=recompute_count,
+            kv_cache_recompute_mean_seconds=rate(recompute_seconds, recompute_count),
             progress=progress.to_json(),
         )
         payload["progress"].pop("trained_ids")
@@ -266,6 +335,8 @@ class FullRun:
             except EpisodeError as exc:
                 if self.worker.generation_error is not None:
                     raise RuntimeError("GPU inference failed") from self.worker.generation_error
+                if str(exc) == "OSError: out of pty devices":
+                    raise RuntimeError("Endless PTY allocation exhausted") from exc
                 return episode, task, None, time.monotonic() - start, str(exc)
             return episode, task, payload, seconds, None
 
@@ -439,16 +510,20 @@ class FullRun:
             checkpoint = latest_checkpoint(self.directory / "checkpoints")
         elif self.cli.resume:
             checkpoint = Path(self.cli.resume).resolve()
-        if self.cli.verify_resume and checkpoint is None:
-            raise ValueError("--verify-resume requires a complete checkpoint")
-        async with open_worker(
-            self.config["skyrl_root"], self.config["model"], self.directory, self.config["concurrency"], self.generate,
-        ) as worker:
-            self.worker = worker
-            config_hash = hashlib.sha256(
-                json.dumps(self.config, sort_keys=True, separators=(",", ":")).encode()
-            ).hexdigest()
-            identity = dict(config_sha256=config_hash, parquet_sha256=worker.manifest["hashes"],
+        if checkpoint is None:
+            if self.cli.verify_resume:
+                raise ValueError("--verify-resume requires a complete checkpoint")
+            if self.cli.previous_pack_cap is not None:
+                raise ValueError("--resume-with-token-only-packing requires a complete checkpoint")
+        async with AsyncExitStack() as stack:
+            async def start_worker():
+                return await stack.enter_async_context(open_worker(
+                    self.config["skyrl_root"], self.config["model"], self.directory,
+                    self.config["concurrency"], self.generate,
+                ))
+
+            worker = self.worker = await start_worker()
+            identity = dict(config_sha256=config_digest(self.config), parquet_sha256=worker.manifest["hashes"],
                             protocol=worker.manifest.get("protocol"))
             protocol = identity["protocol"]
             if protocol is not None and (
@@ -458,10 +533,12 @@ class FullRun:
             ):
                 raise RuntimeError("AcceRL and SkyRL rollout context settings differ")
             self.sequence = EpisodeSequence(worker.manifest["train"], self.config["seed"])
+            packing_changed = False
             if checkpoint is not None:
                 manifest = read_checkpoint(checkpoint)
-                if manifest["identity"] != identity:
-                    raise RuntimeError("Frozen experiment configuration or dataset changed across resume")
+                packing_changed = check_resume_identity(
+                    manifest["identity"], identity, self.config, self.cli.previous_pack_cap,
+                )
                 self.progress = Progress.from_json(manifest["progress"])
                 for path in (self.directory / "exports").glob("episodes-*/validation.json"):
                     result = json.loads(path.read_text())
@@ -476,6 +553,16 @@ class FullRun:
             write_json(self.directory / "experiment.json", dict(config=self.config, **identity))
             await self.initialize(checkpoint)
             self.progress.initialization_seconds += self.update_clock()
+            if packing_changed:
+                write_json(self.directory / "config-token-only.json", self.config)
+                write_json(self.directory / "packing-change.json", dict(
+                    checkpoint=str(checkpoint), completed=self.progress.completed,
+                    previous_max_sequences_per_pack=self.cli.previous_pack_cap,
+                    max_sequences_per_pack=self.config["max_sequences_per_pack"],
+                    train_token_budget=self.config["train_token_budget"],
+                    previous_config_sha256=manifest["identity"]["config_sha256"],
+                    config_sha256=identity["config_sha256"],
+                ))
             if self.cli.verify_resume:
                 previous = self.progress.optimizer_step
                 report = await self.optimize(1, record=False)
@@ -490,8 +577,8 @@ class FullRun:
             if self.progress.completed > budget:
                 raise RuntimeError("Checkpoint progress exceeds the requested episode budget")
             if (self.progress.completed and self.progress.completed % VALIDATION_INTERVAL == 0
-                    and self.cli.episodes == FULL_BUDGET):
-                await self.validate(final=self.progress.completed == FULL_BUDGET)
+                    and not self.cli.pressure):
+                await self.validate(final=self.progress.completed == budget)
 
             while self.progress.completed < budget and not self.stop_requested:
                 start = time.monotonic()
@@ -500,9 +587,14 @@ class FullRun:
                 self.update_clock()
                 if not self.cli.pressure:
                     await self.save(identity)
-                final = goal == FULL_BUDGET
-                if final or goal % VALIDATION_INTERVAL == 0:
-                    await self.validate(final=final)
+                if goal % VALIDATION_INTERVAL == 0:
+                    if self.cli.recycle_environment and goal < budget:
+                        await stack.aclose()
+                        self.worker = await start_worker()
+                        if self.worker.manifest != worker.manifest:
+                            raise RuntimeError("Endless environment manifest changed after restart")
+                        print(f"[endless] recycled environment worker at episode {goal}", flush=True)
+                    await self.validate(final=goal == budget)
                 self.update_clock()
                 self.record_boundary(wall_boundary_seconds=time.monotonic() - start)
                 print(f"[endless] completed={goal}/{budget} optimizer_step={self.progress.optimizer_step} "
@@ -528,16 +620,36 @@ def main():
     parser.add_argument("mode", choices=("smoke", "train"))
     parser.add_argument("--config", type=Path, default=Path(__file__).with_name("full.json"))
     parser.add_argument("--run-dir", type=Path, required=True)
-    parser.add_argument("--episodes", type=int, choices=(CHECKPOINT_INTERVAL, FULL_BUDGET), default=FULL_BUDGET)
+    parser.add_argument("--episodes", type=int, default=FULL_BUDGET)
+    parser.add_argument("--recycle-environment", action="store_true",
+                        help="Restart the environment subprocess at drained validation boundaries")
     parser.add_argument("--resume", help="'latest' or an explicit trusted complete local checkpoint")
+    parser.add_argument("--resume-with-token-only-packing", action="store_true",
+                        help="Resume with the configured sequence cap lifted, keeping the token budget")
     parser.add_argument("--verify-resume", action="store_true")
     parser.add_argument("--pressure", action="store_true")
     parser.add_argument("--pressure-steps", type=int, choices=(1, 2), default=1)
     parser.add_argument("--concurrency", type=int)
+    parser.add_argument("--monitor-policy-entropy", action="store_true",
+                        help="Log action-token policy entropy without adding it to the PPO loss")
     cli = parser.parse_args()
+    if not CHECKPOINT_INTERVAL <= cli.episodes <= FULL_BUDGET or cli.episodes % CHECKPOINT_INTERVAL:
+        parser.error(f"--episodes must be a multiple of {CHECKPOINT_INTERVAL} up to {FULL_BUDGET}")
     config = json.loads(cli.config.read_text())
     if cli.concurrency is not None:
         config["concurrency"] = cli.concurrency
+    if "ppo_loss_reduction" in config:
+        parser.error("Remove ppo_loss_reduction from the config to use trajectory-equal loss")
+    threshold = config.get("length_penalty_threshold", 0)
+    penalty = config.get("length_penalty_per_token", 0.0)
+    if type(threshold) is not int or threshold < 0 or not math.isfinite(penalty) or penalty < 0:
+        parser.error("Length penalty requires a nonnegative integer threshold and a finite nonnegative rate")
+    cli.previous_pack_cap = None
+    if cli.resume_with_token_only_packing:
+        if cli.mode != "train" or not cli.resume or config["max_sequences_per_pack"] <= 0:
+            parser.error("Token-only migration requires training resume with the original capped config")
+        cli.previous_pack_cap = config["max_sequences_per_pack"]
+        config["max_sequences_per_pack"] = 0
     if (config["trainer_ranks"] != 3 or config["train_batch_size"] % config["trainer_ranks"]
             or config["train_token_budget"] < config["max_input_length"] + config["max_generate_length"]
             or config["concurrency"] < 1):
